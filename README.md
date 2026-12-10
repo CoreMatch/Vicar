@@ -1,8 +1,8 @@
 # BotBridge
 
-BotBridge routes QQ group commands to HA services and sends their status alerts back to the group. The initial server roles are Minecraft and Armorial.
+BotBridge connects QQ groups to Armorial accounts and Minecraft. It provides account linking, rotating skin GIFs, opt-in chat relay, and service status commands.
 
-[BotBridge v1 specification](https://github.com/CoreMatch/MC-Contract/blob/main/docs/dev/BotBridge/BotBridge-v1-Draft.md) · [OpenAPI](https://github.com/CoreMatch/MC-Contract/blob/main/docs/api/openapi/botbridge-v1.yaml)
+[Commands and deployment](https://wiki.mcnb.dev/deploy/botbridge) · [BotBridge v1 specification](https://github.com/CoreMatch/MC-Contract/blob/main/docs/dev/BotBridge/BotBridge-v1-Draft.md) · [OpenAPI](https://github.com/CoreMatch/MC-Contract/blob/main/docs/api/openapi/botbridge-v1.yaml)
 
 ## Run
 

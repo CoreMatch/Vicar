@@ -24,11 +24,13 @@ function cuboid(x, y, z, w, h, d, u, v, grow = 0, mirrored = false, overlay = fa
   const ltb = [left, top, back];
   const rtb = [right, top, back];
   const face = (points, uv, size, normal) => ({ points, uv, size, normal, mirrored, overlay });
+  const leftUV = [mirrored ? u + d + w : u, v + d];
+  const rightUV = [mirrored ? u : u + d + w, v + d];
   return [
     face([ltf, rtf, lbf], [u + d, v + d], [w, h], [0, 0, 1]),
     face([rtb, ltb, rbb], [u + 2 * d + w, v + d], [w, h], [0, 0, -1]),
-    face([ltb, ltf, lbb], [u, v + d], [d, h], [-1, 0, 0]),
-    face([rtf, rtb, rbf], [u + d + w, v + d], [d, h], [1, 0, 0]),
+    face([ltb, ltf, lbb], leftUV, [d, h], [-1, 0, 0]),
+    face([rtf, rtb, rbf], rightUV, [d, h], [1, 0, 0]),
     face([ltb, rtb, ltf], [u + d, v], [w, d], [0, 1, 0]),
     face([lbf, rbf, lbb], [u + d + w, v], [w, d], [0, -1, 0]),
   ];
