@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { CloudEvent } from 'cloudevents';
 import { v5 as uuidv5 } from 'uuid';
 import { openDatabase } from './database.js';
+import { createCommunity } from './community.js';
 import { authorized, boundedJSON, commandType, destinationPattern, failure, fingerprint, keyPattern, plainText, serviceHTTP, success } from './http.js';
 
 const commands = new Map([['/mc status', 'mc.status'], ['/ha status', 'ha.status']]);
@@ -56,16 +57,18 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
   const startSend = db.prepare("UPDATE work SET status='sending',attempts=attempts+1,updated=? WHERE id=?");
   const pendingPerService = db.prepare("SELECT count(*) AS total FROM work WHERE service=? AND kind='active' AND status IN ('queued','sending')");
   const pendingCommands = db.prepare("SELECT count(*) AS total FROM work WHERE service=? AND kind='command' AND status IN ('queued','handling','sending')");
-  const submit = db.transaction((service, destination, key, text) => {
+  const submit = db.transaction((service, destination, key, text, lifetime = 120_000) => {
     const now = clock();
     const signature = fingerprint(JSON.stringify([destination, text]));
     const previous = findSubmission.get(service, key);
     if (previous) return previous.signature === signature ? { row: previous } : { conflict: true };
     if (pendingPerService.get(service).total >= 64) return { capacity: true };
     const id = randomUUID();
-    insert.run({ id, kind: 'active', service, destination, key, signature, command: null, providerId: null, text, now, expires: now + 120_000 });
+    insert.run({ id, kind: 'active', service, destination, key, signature, command: null, providerId: null, text, now, expires: now + lifetime });
     return { row: get.get(id), created: true };
   });
+
+  const community = createCommunity({ app, db, config, groups, adapter, clock, submit, statusData });
 
   function producer(request) {
     for (const [name, service] of services) if (authorized(request.headers.authorization, service.producerToken)) return [name, service];
@@ -99,6 +102,7 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
     if (stopping || !workerHealthy || event.bot || !event.plain || typeof event.id !== 'string' || !event.id || typeof event.content !== 'string') return;
     const destination = byExternalGroup.get(event.group);
     if (!destination || /[\r\n]/u.test(event.content)) return;
+    if (community.admit(event, destination)) return;
     const command = commands.get(event.content.replace(/^[ \t]+|[ \t]+$/gu, '').replace(/[ \t]+/gu, ' '));
     const service = command && groups.get(destination).routes[command];
     if (!service || pendingCommands.get(service).total >= 32) return;
@@ -138,6 +142,9 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
     const now = clock();
     if (now >= row.expires) return finish.run('failed', 'delivery_expired', now, row.id);
     const proactive = row.kind === 'active';
+    if (proactive && row.service.startsWith('chat:') && !groups.get(row.destination)?.chat?.enabled) {
+      return finish.run('failed', 'delivery_denied', now, row.id);
+    }
     startSend.run(now, row.id);
     if (proactive) db.prepare('INSERT INTO active_attempt VALUES (?,?)').run(row.destination, now);
     let result;
@@ -179,6 +186,7 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
     if (now >= nextCleanup) {
       db.prepare("DELETE FROM work WHERE updated<? AND status IN ('delivered','failed','unknown')").run(now - 7 * day);
       db.prepare('DELETE FROM active_attempt WHERE at<=?').run(now - 60_000);
+      community.cleanup(now);
       nextCleanup = now + 60_000;
     }
     if (!adapter.ready()) return;
@@ -190,7 +198,7 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
     if (active) return;
     const row = db.prepare(`SELECT * FROM work AS w WHERE kind='active' AND status='queued' AND due<=?
       AND (SELECT count(*) FROM active_attempt AS a WHERE a.destination=w.destination AND a.at>?)<2
-      ORDER BY created LIMIT 1`).get(now, now - 60_000);
+      ORDER BY (w.service GLOB 'chat:*'), created LIMIT 1`).get(now, now - 60_000);
     if (row) active = deliver(row, row.text).catch(workerError).finally(() => { active = undefined; });
   }
 
@@ -200,7 +208,7 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
   app.addHook('onClose', async () => {
     stopping = true;
     clearInterval(timer);
-    await Promise.allSettled([...processing.values(), active]);
+    await Promise.allSettled([...processing.values(), active, community.close()]);
     try { await adapter.stop(); } finally { close(); }
   });
   return app;

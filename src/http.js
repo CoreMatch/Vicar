@@ -46,7 +46,7 @@ export function serviceHTTP({ ready, tls, logger = false }) {
   return server;
 }
 
-export async function boundedJSON(response, limit = 8192) {
+export async function boundedBody(response, limit) {
   if (!response.body) return null;
   const chunks = [];
   let length = 0;
@@ -55,5 +55,10 @@ export async function boundedJSON(response, limit = 8192) {
     if (length > limit) throw new Error('Response exceeds the configured limit');
     chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return Buffer.concat(chunks);
+}
+
+export async function boundedJSON(response, limit = 8192) {
+  const body = await boundedBody(response, limit);
+  return body ? JSON.parse(body.toString('utf8')) : null;
 }

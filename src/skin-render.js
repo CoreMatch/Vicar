@@ -1,0 +1,129 @@
+import { parentPort, workerData } from 'node:worker_threads';
+import gifenc from 'gifenc';
+import { PNG } from 'pngjs';
+
+const { GIFEncoder, quantize, applyPalette } = gifenc;
+const width = 128;
+const height = 144;
+const background = [29, 39, 54, 255];
+
+// Coordinates are relative to the model's feet, with the front facing +Z.
+function cuboid(x, y, z, w, h, d, u, v, grow = 0, mirrored = false, overlay = false) {
+  const left = x - grow;
+  const right = x + w + grow;
+  const bottom = y - grow;
+  const top = y + h + grow;
+  const back = z - grow;
+  const front = z + d + grow;
+  const lbf = [left, bottom, front];
+  const rbf = [right, bottom, front];
+  const ltf = [left, top, front];
+  const rtf = [right, top, front];
+  const lbb = [left, bottom, back];
+  const rbb = [right, bottom, back];
+  const ltb = [left, top, back];
+  const rtb = [right, top, back];
+  const face = (points, uv, size, normal) => ({ points, uv, size, normal, mirrored, overlay });
+  return [
+    face([ltf, rtf, lbf], [u + d, v + d], [w, h], [0, 0, 1]),
+    face([rtb, ltb, rbb], [u + 2 * d + w, v + d], [w, h], [0, 0, -1]),
+    face([ltb, ltf, lbb], [u, v + d], [d, h], [-1, 0, 0]),
+    face([rtf, rtb, rbf], [u + d + w, v + d], [d, h], [1, 0, 0]),
+    face([ltb, rtb, ltf], [u + d, v], [w, d], [0, 1, 0]),
+    face([lbf, rbf, lbb], [u + d + w, v], [w, d], [0, -1, 0]),
+  ];
+}
+
+function skinFaces(slim, legacy) {
+  const arm = slim && !legacy ? 3 : 4;
+  const faces = [
+    ...cuboid(-4, 24, -4, 8, 8, 8, 0, 0),
+    ...cuboid(-4, 12, -2, 8, 12, 4, 16, 16),
+    ...cuboid(-4 - arm, 12, -2, arm, 12, 4, 40, 16),
+    ...cuboid(4, 12, -2, arm, 12, 4, legacy ? 40 : 32, legacy ? 16 : 48, 0, legacy),
+    ...cuboid(-4, 0, -2, 4, 12, 4, 0, 16),
+    ...cuboid(0, 0, -2, 4, 12, 4, legacy ? 0 : 16, legacy ? 16 : 48, 0, legacy),
+    ...cuboid(-4, 24, -4, 8, 8, 8, 32, 0, 0.5, false, true),
+  ];
+  if (!legacy) faces.push(
+    ...cuboid(-4, 12, -2, 8, 12, 4, 16, 32, 0.25, false, true),
+    ...cuboid(-4 - arm, 12, -2, arm, 12, 4, 40, 32, 0.25, false, true),
+    ...cuboid(4, 12, -2, arm, 12, 4, 48, 48, 0.25, false, true),
+    ...cuboid(-4, 0, -2, 4, 12, 4, 0, 32, 0.25, false, true),
+    ...cuboid(0, 0, -2, 4, 12, 4, 0, 48, 0.25, false, true),
+  );
+  return faces;
+}
+
+function paintFace(frame, depth, face, skin, project, light) {
+  const [a, b, c] = face.points.map(project);
+  const ax = b[0] - a[0], ay = b[1] - a[1];
+  const bx = c[0] - a[0], by = c[1] - a[1];
+  const det = ax * by - ay * bx;
+  if (Math.abs(det) < 0.0001) return;
+  const [textureX, textureY] = face.uv;
+  const [textureW, textureH] = face.size;
+  const scale = skin.width / 64;
+  const xs = [a[0], b[0], c[0], c[0] + ax];
+  const ys = [a[1], b[1], c[1], c[1] + ay];
+  for (let y = Math.max(0, Math.floor(Math.min(...ys))); y < Math.min(height, Math.ceil(Math.max(...ys))); y++) {
+    for (let x = Math.max(0, Math.floor(Math.min(...xs))); x < Math.min(width, Math.ceil(Math.max(...xs))); x++) {
+      const dx = x + 0.5 - a[0], dy = y + 0.5 - a[1];
+      const u = (by * dx - bx * dy) / det;
+      const v = (ax * dy - ay * dx) / det;
+      if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+      const z = a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]);
+      const pixel = y * width + x;
+      if (z <= depth[pixel]) continue;
+      const tx = Math.floor(u * textureW * scale);
+      const sx = textureX * scale + (face.mirrored ? textureW * scale - 1 - tx : tx);
+      const sy = textureY * scale + Math.floor(v * textureH * scale);
+      const src = (sy * skin.width + sx) * 4;
+      const alpha = face.overlay ? skin.data[src + 3] / 255 : 1;
+      if (!alpha) continue;
+      const dst = pixel * 4;
+      for (let i = 0; i < 3; i++) frame[dst + i] = Math.round(skin.data[src + i] * light * alpha + frame[dst + i] * (1 - alpha));
+      depth[pixel] = z;
+    }
+  }
+}
+
+export function renderSkin(png, slim) {
+  if (png.length < 33 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) throw new Error('Invalid skin PNG');
+  const w = png.readUInt32BE(16);
+  const h = png.readUInt32BE(20);
+  if (w < 64 || w > 512 || w % 64 || (h !== w && h * 2 !== w)) throw new Error('Unsupported skin size');
+  const skin = PNG.sync.read(png);
+  const faces = skinFaces(slim, h !== w);
+  const gif = GIFEncoder();
+  const tilt = 0.14;
+  const frames = 32;
+  for (let index = 0; index < frames; index++) {
+    const angle = 2 * Math.PI * index / frames;
+    const sin = Math.sin(angle);
+    const cos = Math.cos(angle);
+    const view = [sin * Math.cos(tilt), Math.sin(tilt), cos * Math.cos(tilt)];
+    const project = ([x, y, z]) => {
+      const side = x * cos - z * sin;
+      const forward = x * sin + z * cos;
+      const up = y - 16;
+      return [width / 2 + 3.85 * side, height / 2 - 3.85 * (up * Math.cos(tilt) - forward * Math.sin(tilt)),
+        up * Math.sin(tilt) + forward * Math.cos(tilt)];
+    };
+    const frame = new Uint8Array(width * height * 4);
+    for (let pixel = 0; pixel < frame.length; pixel += 4) frame.set(background, pixel);
+    const depth = new Float32Array(width * height).fill(-Infinity);
+    for (const face of faces) {
+      const [nx, ny, nz] = face.normal;
+      if (nx * view[0] + ny * view[1] + nz * view[2] <= 1e-5) continue;
+      const light = ny ? 1 : 0.82 + 0.14 * Math.abs(nx * view[0] + nz * view[2]);
+      paintFace(frame, depth, face, skin, project, light);
+    }
+    const palette = quantize(frame, 256);
+    gif.writeFrame(applyPalette(frame, palette), width, height, { palette, delay: 80, repeat: 0 });
+  }
+  gif.finish();
+  return gif.bytes();
+}
+
+if (parentPort) parentPort.postMessage(renderSkin(Buffer.from(workerData.png), workerData.slim));

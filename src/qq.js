@@ -9,7 +9,7 @@ export function normalizeQQ(message) {
   const selfMention = leading && message.mentions?.some(mention => mention.is_you === true
     && [mention.id, mention.member_openid].includes(leading[1]));
   return {
-    group: message.groupOpenid, id: message.messageId, bot: message.senderIsBot === true,
+    group: message.groupOpenid, id: message.messageId, sender: message.senderId, bot: message.senderIsBot === true,
     plain: (message.msgType === undefined || message.msgType === 0) && !message.attachments?.length
       && !message.msgElements?.length && !message.raw?.ark_data,
     content: selfMention ? message.content.slice(leading[0].length) : message.content,
@@ -35,18 +35,30 @@ export function createQQAdapter({ appId, appSecret }, report = () => {}) {
     ready: () => connected,
     start: () => bot.start(),
     stop: () => bot.stop(),
+    async sendGIF(group, gif, replyId, content) {
+      try {
+        await bot.sendImage({ scope: 'group', targetId: group, msgId: replyId }, { buffer: gif }, { content });
+        return { status: 'delivered' };
+      } catch (error) {
+        return deliveryError(error);
+      }
+    },
     async send(group, text, replyId) {
       try {
         if (replyId) await bot.api.post(`/v2/groups/${encodeURIComponent(group)}/messages`, { content: text, msg_type: 0, msg_id: replyId, msg_seq: 1 });
         else await bot.sendText({ scope: 'group', targetId: group }, text);
         return { status: 'delivered' };
       } catch (error) {
-        if (!(error instanceof ApiError)) return { status: 'unknown', code: 'delivery_unknown' };
-        if (error.httpStatus === 429 || error.bizCode === 22009) return { status: 'retry', code: 'delivery_rate_limited' };
-        if (error.httpStatus === 401 || error.httpStatus === 403) return { status: 'failed', code: 'delivery_denied' };
-        if (error.httpStatus >= 400 && error.httpStatus < 500 && error.httpStatus !== 408) return { status: 'failed', code: 'delivery_rejected' };
-        return { status: 'unknown', code: 'delivery_unknown' };
+        return deliveryError(error);
       }
     },
   };
+}
+
+function deliveryError(error) {
+  if (!(error instanceof ApiError)) return { status: 'unknown', code: 'delivery_unknown' };
+  if (error.httpStatus === 429 || error.bizCode === 22009) return { status: 'retry', code: 'delivery_rate_limited' };
+  if (error.httpStatus === 401 || error.httpStatus === 403) return { status: 'failed', code: 'delivery_denied' };
+  if (error.httpStatus >= 400 && error.httpStatus < 500 && error.httpStatus !== 408) return { status: 'failed', code: 'delivery_rejected' };
+  return { status: 'unknown', code: 'delivery_unknown' };
 }

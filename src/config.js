@@ -36,6 +36,15 @@ export function loadConfig(role, path) {
   if (!tls && !['127.0.0.1', '::1'].includes(host)) throw new Error('Configure TLS before exposing the private listener beyond loopback');
   const common = { role, database: required(raw.database, 'database path'), tls, host, port: port(raw.port) };
   if (role === 'bridge') {
+    if (Object.keys(raw.services).some(name => name.startsWith('chat:'))) throw new Error('Reserved service name prefix');
+    let accounts;
+    if (raw.accounts) {
+      const panelURL = url(raw.accounts.panelURL);
+      if (new URL(panelURL).pathname !== '/botbridge') throw new Error('Set the Armorial panel URL to /botbridge');
+      const redisURL = raw.accounts.redisURLEnv ? environment(raw.accounts.redisURLEnv, 'Redis URL') : undefined;
+      if (redisURL && !['redis:', 'rediss:'].includes(new URL(redisURL).protocol)) throw new Error('Invalid Redis URL');
+      accounts = { panelURL, redisURL, armorialURL: url(raw.accounts.armorialURL), yggdrasilURL: url(raw.accounts.yggdrasilURL) };
+    }
     const services = Object.fromEntries(Object.entries(raw.services).map(([name, service]) => [name, {
       producerToken: token(service.producerTokenEnv), commandToken: token(service.commandTokenEnv),
       commandURL: url(service.commandURL), destinations: service.destinations,
@@ -46,7 +55,10 @@ export function loadConfig(role, path) {
         if (!['mc.status', 'ha.status'].includes(command) || !Object.hasOwn(services, service)
           || !services[service].destinations.includes(name)) throw new Error('Invalid command route');
       }
-      return [name, { routes: group.routes, externalId: environment(group.externalIdEnv, 'QQ group OpenID') }];
+      if (group.chat !== undefined && typeof group.chat?.enabled !== 'boolean') throw new Error('Expected an explicit chat enabled flag');
+      if (group.chat?.enabled && !accounts) throw new Error('Chat relay needs Armorial account binding');
+      const chat = group.chat?.enabled ? { enabled: true, token: token(group.chat.tokenEnv) } : undefined;
+      return [name, { routes: group.routes, externalId: environment(group.externalIdEnv, 'QQ group OpenID'), chat }];
     }));
     const ids = Object.values(groups).map(group => group.externalId);
     if (!ids.length || new Set(ids).size !== ids.length) throw new Error('Configure unique QQ groups');
@@ -54,10 +66,11 @@ export function loadConfig(role, path) {
       if (!Array.isArray(service.destinations) || service.destinations.some(name => !Object.hasOwn(groups, name))) throw new Error('Invalid producer destination');
       return [service.producerToken, service.commandToken];
     });
+    for (const group of Object.values(groups)) if (group.chat) secrets.push(group.chat.token);
     if (!secrets.length || new Set(secrets).size !== secrets.length) throw new Error('Configure independent directional credentials');
     const source = new URL(required(raw.source, 'CloudEvent source')).href;
     const qq = { appId: environment(raw.qq.appIdEnv, 'QQ app ID'), appSecret: environment(raw.qq.appSecretEnv, 'QQ app secret') };
-    return { ...common, qq, services, groups, source };
+    return { ...common, qq, services, groups, source, accounts };
   }
   const destination = required(raw.destination, 'destination alias');
   if (!destinationPattern.test(destination)) throw new Error('Invalid destination alias');

@@ -3,6 +3,11 @@
   "database": "bridge.sqlite",
   "source": "urn:botbridge:example",
   "qq": { "appIdEnv": "QQ_APP_ID", "appSecretEnv": "QQ_APP_SECRET" },
+  "accounts": {
+    "panelURL": "https://armorial.example.com/botbridge",
+    "armorialURL": "http://127.0.0.1:2778",
+    "yggdrasilURL": "http://127.0.0.1:2770"
+  },
   "services": {
     "mc": {
       "commandURL": "http://127.0.0.1:8361/v1/commands",
@@ -20,6 +25,7 @@
   "groups": {
     "community": {
       "externalIdEnv": "QQ_GROUP_OPENID",
+      "chat": { "enabled": false, "tokenEnv": "MC_CHAT_TOKEN" },
       "routes": { "mc.status": "mc", "ha.status": "ha" }
     }
   }
