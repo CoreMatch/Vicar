@@ -1,0 +1,26 @@
+{
+  "port": 8360,
+  "database": "bridge.sqlite",
+  "source": "urn:botbridge:example",
+  "qq": { "appIdEnv": "QQ_APP_ID", "appSecretEnv": "QQ_APP_SECRET" },
+  "services": {
+    "mc": {
+      "commandURL": "http://127.0.0.1:8361/v1/commands",
+      "commandTokenEnv": "MC_COMMAND_TOKEN",
+      "producerTokenEnv": "MC_PRODUCER_TOKEN",
+      "destinations": ["community"]
+    },
+    "ha": {
+      "commandURL": "http://127.0.0.1:8362/v1/commands",
+      "commandTokenEnv": "HA_COMMAND_TOKEN",
+      "producerTokenEnv": "HA_PRODUCER_TOKEN",
+      "destinations": ["community"]
+    }
+  },
+  "groups": {
+    "community": {
+      "externalIdEnv": "QQ_GROUP_OPENID",
+      "routes": { "mc.status": "mc", "ha.status": "ha" }
+    }
+  }
+}
