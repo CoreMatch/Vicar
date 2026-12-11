@@ -32,6 +32,25 @@ type Adapter interface {
 	Send(ctx context.Context, group, text, replyID string) Delivery
 }
 
+// Button and Panel describe optional rich actions without provider payload fields.
+type Button struct {
+	ID, Label, Command, URL, Hint string
+	Enter                         bool
+}
+
+type Panel struct {
+	Markdown string
+	Rows     [][]Button
+}
+
+type PanelSender interface {
+	SendPanel(ctx context.Context, group string, panel Panel, replyID string) Delivery
+}
+
+type GIFSender interface {
+	SendGIF(ctx context.Context, group string, gif []byte, replyID, caption string) Delivery
+}
+
 type Feature interface {
 	Admit(event Event, destination, text string) bool
 	Locale(ctx context.Context, sender, fallback string) string
