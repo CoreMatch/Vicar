@@ -14,6 +14,32 @@ import (
 
 type recordingAdapter struct{ delivered chan Event }
 
+type mentionRecorder struct {
+	Feature
+	texts []string
+}
+
+func (*mentionRecorder) Admit(_ Event, _, text string) bool {
+	return text == "帮助" || text == "bind"
+}
+
+func (f *mentionRecorder) AdmitMention(_ Event, _, text string) { f.texts = append(f.texts, text) }
+
+func TestMentionFallbackRunsAfterCommands(t *testing.T) {
+	feature := &mentionRecorder{}
+	s := &service{ctx: context.Background(), feature: feature, byGroup: map[string]string{"group": "community"}}
+	s.healthy.Store(true)
+	for _, text := range []string{"", "bind", "ha status", "mc\tstatus", "/unknown", "你好"} {
+		s.admit(Event{Group: "group", ID: "message", Content: text, Plain: true, Mentioned: true})
+	}
+	s.admit(Event{Group: "group", ID: "message", Content: "普通群聊", Plain: true})
+	s.admit(Event{Group: "group", ID: "message", Content: "附件", Mentioned: true})
+	s.admit(Event{Group: "group", ID: "message", Content: "机器人", Plain: true, Mentioned: true, Bot: true})
+	if len(feature.texts) != 1 || feature.texts[0] != "你好" {
+		t.Fatalf("unexpected fallback messages: %q", feature.texts)
+	}
+}
+
 func (recordingAdapter) Name() string                           { return "qq" }
 func (recordingAdapter) Instance() string                       { return "test" }
 func (recordingAdapter) Ready() bool                            { return true }

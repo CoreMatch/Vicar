@@ -61,6 +61,11 @@ type Feature interface {
 
 type FeatureRegistrar func(Dependencies) (Feature, error)
 
+// MentionFallback optionally handles plain bot mentions after command routing.
+type MentionFallback interface {
+	AdmitMention(event Event, destination, text string)
+}
+
 type Dependencies struct {
 	Mux      *http.ServeMux
 	DB       *sql.DB

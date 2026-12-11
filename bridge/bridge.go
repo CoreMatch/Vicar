@@ -170,6 +170,7 @@ func (b *service) admit(event Event) {
 		return
 	}
 	text := strings.Trim(event.Content, " \t")
+	canForward := event.Mentioned && text != "" && !strings.HasPrefix(text, "/")
 	switch {
 	case text == "/vicar" || (event.Mentioned && text == ""):
 		text = "帮助"
@@ -193,6 +194,9 @@ func (b *service) admit(event Event) {
 	group := b.config.Groups[destination]
 	name := group.Routes[command]
 	if name == "" {
+		if fallback, ok := b.feature.(MentionFallback); ok && command == "" && canForward {
+			fallback.AdmitMention(event, destination, text)
+		}
 		return
 	}
 	b.workerError(b.enqueueCommand(event, destination, group.Locale, command, name))
