@@ -17,7 +17,7 @@ class ReleaseTest(unittest.TestCase):
         completed = []
         core_old, vicar_old = "releases/core-old", "releases/vicar-old"
         core_new, vicar_new = "releases/core-new", "releases/vicar-new"
-        commits = ("a" * 40, "b" * 40, "c" * 40)
+        commits = ("a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40, "f" * 40)
 
         def restart(role):
             completed.append(role)
@@ -39,6 +39,7 @@ class ReleaseTest(unittest.TestCase):
                 guard=lambda action: completed.append("core-ready"),
                 profile_lookup=lambda core: completed.append("profile-lookup"),
                 restart_role=restart,
+                install_unit=lambda path: None,
                 publish_webui=lambda *args: completed.append("webui"),
                 rollback_webui=lambda *args: completed.append("restore-webui"),
             ):

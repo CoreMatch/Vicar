@@ -6,6 +6,7 @@ usage() {
   printf '%s\n' 'Set VICAR_DEPLOY_SSH to override root@www.lan.'
   printf '%s\n' 'SSH can prompt for a password at a terminal. In CI, use an SSH key or set SSHPASS for sshpass.'
   printf '%s\n' 'Set ARMORIAL_CORE_DIR to override the sibling Core checkout.'
+  printf '%s\n' 'Go Vicar builds require a Linux amd64 runner with Go and a C compiler.'
 }
 
 mode="${1:---check}"
@@ -52,21 +53,39 @@ git -C "$root" rev-parse FETCH_HEAD > "$work/vicar-revision"
 git -C "$core" rev-parse FETCH_HEAD > "$work/core-revision"
 git ls-remote --exit-code https://github.com/CoreMatch/Armorial-WebUI.git refs/heads/104 |
   cut -f1 > "$work/webui-revision"
-git -C "$root" archive --format=tar "$(cat "$work/vicar-revision")" > "$work/vicar.tar"
-mkdir "$work/core-source"
+mkdir "$work/source" "$work/bin" "$work/core-source"
+git -C "$root" archive "$(cat "$work/vicar-revision")" scripts/deploy-production.py scripts/vicar-go@.service |
+  tar -xf - -C "$work/source"
 git -C "$core" archive "$(cat "$work/core-revision")" | tar -xf - -C "$work/core-source"
 (
   cd "$work/core-source"
   go test ./...
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$work/Armorial" .
 )
-tar -C "$work" -cf - Armorial vicar.tar vicar-revision core-revision webui-revision |
+
+for selection in 'Vicar-Armorial ha' 'Vicar-MC mc' 'Vicar-QQ bridge'; do
+  read -r repo role <<< "$selection"
+  checkout="$work/$repo"
+  git clone --quiet --no-tags --depth=1 --branch main "https://github.com/CoreMatch/$repo.git" "$checkout"
+  git -C "$checkout" rev-parse HEAD > "$work/$role-revision"
+  package="./cmd/vicar-$role"
+  if [[ "$role" == bridge ]]; then package=./cmd/vicar-qq; fi
+  (
+    cd "$checkout"
+    go test ./...
+    CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -tags netgo,osusergo \
+      -ldflags='-s -w -linkmode external -extldflags -static' -o "$work/bin/$role" "$package"
+  )
+done
+
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+  -czf "$work/vicar-sdk.tar.gz" -C "$work/Vicar-Armorial" manifest.json src
+tar -C "$work" -cf - Armorial bin source vicar-sdk.tar.gz vicar-revision core-revision webui-revision \
+  ha-revision mc-revision bridge-revision |
   "${transport[@]}" -- "$target" '
     set -eu
     staging=$(mktemp -d)
     trap '\''rm -rf -- "$staging"'\'' EXIT
     tar -xf - -C "$staging"
-    mkdir "$staging/source"
-    tar -xf "$staging/vicar.tar" -C "$staging/source"
     /www/server/panel/pyenv/bin/python "$staging/source/scripts/deploy-production.py" --apply "$staging"
   '

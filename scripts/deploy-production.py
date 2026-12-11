@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -23,11 +24,11 @@ VICAR = Path("/www/wwwroot/vicar")
 CORE = Path("/www/wwwroot/ha")
 SDKHANDLER = Path("/www/wwwroot/sdkh")
 CONFIG = Path("/etc/vicar")
-NODE = Path("/www/server/nodejs/v24.18.0/bin")
 RUNUSER = Path("/usr/sbin/runuser")
 PANEL = Path("/www/server/panel")
 GUARD = PANEL / "plugin/ha_service_guard"
 NODE_PROJECTS = Path("/www/server/nodejs/vhost")
+GO_UNIT = Path("/etc/systemd/system/vicar-go@.service")
 ROLES = {"ha": 8362, "mc": 8361, "bridge": 8360}
 CORE_URL = "http://127.0.0.1:2778"
 SDK_URL = CORE_URL + "/services/sdk-packages"
@@ -116,8 +117,12 @@ def ready(url, timeout=45):
     raise DeployError(f"Readiness check timed out at {url}")
 
 
+def panel_pid_file(role):
+    return NODE_PROJECTS / "pids" / f"vicar_{role}.pid"
+
+
 def role_pid(role):
-    path = NODE_PROJECTS / "pids" / f"vicar_{role}.pid"
+    path = panel_pid_file(role)
     try:
         pid = int(path.read_text().strip())
         proc = Path("/proc") / str(pid)
@@ -131,7 +136,12 @@ def role_pid(role):
     return pid
 
 
-def restart_role(role):
+def go_pid(role):
+    value = run("systemctl", "show", f"vicar-go@{role}.service", "--property=MainPID", "--value", capture=True)
+    return int(value) if value else 0
+
+
+def stop_panel_role(role):
     pid = role_pid(role)
     if pid:
         os.kill(pid, signal.SIGTERM)
@@ -140,11 +150,49 @@ def restart_role(role):
             if time.monotonic() >= until:
                 raise DeployError(f"{role} did not stop after SIGTERM")
             time.sleep(0.25)
-    run("/bin/bash", NODE_PROJECTS / "scripts" / f"vicar_{role}.sh", quiet=True, timeout=15)
+        path = panel_pid_file(role)
+        if path.is_file() and path.read_text().strip() == str(pid):
+            path.unlink(missing_ok=True)
+
+
+def is_go_release(root):
+    return all((root / "bin" / role).is_file() for role in ROLES)
+
+
+def restart_role(role):
+    unit = f"vicar-go@{role}.service"
+    native = is_go_release(VICAR / "current")
+    if native:
+        stop_panel_role(role)
+        run("systemctl", "enable", unit, quiet=True, timeout=30)
+        run("systemctl", "restart", unit, quiet=True, timeout=45)
+    else:
+        if GO_UNIT.is_file():
+            run("systemctl", "disable", "--now", unit, quiet=True, timeout=45)
+        stop_panel_role(role)
+        run("/bin/bash", NODE_PROJECTS / "scripts" / f"vicar_{role}.sh", quiet=True, timeout=15)
     ready(f"http://127.0.0.1:{ROLES[role]}/readyz")
-    if role_pid(role) is None:
-        raise DeployError(f"Panel did not record the new {role} process")
+    if not (go_pid(role) if native else role_pid(role)):
+        raise DeployError(f"The supervisor did not record the new {role} process")
     print(f"Vicar {role} ready", flush=True)
+
+
+def install_unit(path):
+    if GO_UNIT.is_file():
+        if checksum(GO_UNIT) != checksum(path):
+            raise DeployError(f"Existing {GO_UNIT} differs from the release unit")
+    else:
+        with tempfile.NamedTemporaryFile(dir=GO_UNIT.parent, delete=False) as pending:
+            temporary = Path(pending.name)
+            try:
+                pending.write(path.read_bytes())
+                pending.flush()
+                os.fsync(pending.fileno())
+                temporary.chmod(0o644)
+                temporary.replace(GO_UNIT)
+            finally:
+                temporary.unlink(missing_ok=True)
+    run("systemctl", "daemon-reload", quiet=True, timeout=30)
 
 
 def load_context():
@@ -160,14 +208,18 @@ def load_context():
 def preflight(core, template, state, manage, build):
     core_old = release_link(CORE)
     vicar_old = release_link(VICAR)
-    if run(NODE / "node", "--version", capture=True).split(".")[0] != "v24":
-        raise DeployError("The panel Node runtime must be Node.js 24")
+    native = is_go_release(VICAR / vicar_old)
     guard("dry-run")
     if git(template, "branch", "--show-current") != "104" or git(template, "status", "--porcelain"):
         raise DeployError("The production WebUI template must be a clean checkout of branch 104")
     for role, port in ROLES.items():
-        if role_pid(role) is None or not (NODE_PROJECTS / "scripts" / f"vicar_{role}.sh").is_file():
+        if native:
+            if not GO_UNIT.is_file() or not go_pid(role):
+                raise DeployError(f"The systemd launcher for {role} is unavailable")
+        elif role_pid(role) is None or not (NODE_PROJECTS / "scripts" / f"vicar_{role}.sh").is_file():
             raise DeployError(f"Panel launcher for {role} is unavailable")
+        if not (VICAR / "panel" / role).is_dir() or not (CONFIG / f"{role}.env").is_file():
+            raise DeployError(f"Missing working directory or environment file for {role}")
         role_config = json.loads((CONFIG / f"{role}.json").read_text())
         if not Path(role_config["database"]).is_absolute():
             raise DeployError(f"Expected an absolute SQLite path for {role}")
@@ -213,10 +265,16 @@ def profile_lookup(core):
     lookup = accounts.get("profileLookup")
     id_key = lookup["clientIdEnv"] if lookup else "VICAR_PROFILE_CLIENT_ID"
     secret_key = lookup["clientSecretEnv"] if lookup else "VICAR_PROFILE_CLIENT_SECRET"
-    client_id, secret = json.loads(run(
-        NODE / "node", f"--env-file={env_file}", "-e",
-        "console.log(JSON.stringify(process.argv.slice(1).map(key => process.env[key] ?? '')))",
-        id_key, secret_key, capture=True))
+    credentials = {}
+    expected = {id_key, secret_key}
+    for line in env_file.read_text().splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() in expected:
+            parts = shlex.split(value, comments=True)
+            if len(parts) != 1:
+                raise DeployError("Expected a single Vicar profile credential value")
+            credentials[key.strip()] = parts[0]
+    client_id, secret = (credentials.get(key, "") for key in (id_key, secret_key))
     if not client_id and not secret and not lookup:
         oauth = core["oauth2"]
         client_id = "vicar-profile-" + uuid4().hex[:12]
@@ -243,13 +301,14 @@ def profile_lookup(core):
 
 
 def revisions(stage):
-    commits = [(stage / key).read_text().strip() for key in ("core-revision", "vicar-revision", "webui-revision")]
+    commits = [(stage / key).read_text().strip() for key in ("core-revision", "vicar-revision", "webui-revision",
+                                                "ha-revision", "mc-revision", "bridge-revision")]
     if not all(re.fullmatch(r"[a-f0-9]{40}", commit) for commit in commits):
         raise DeployError("Expected full Git commit IDs in the release bundle")
     return commits
 
 
-def prepare(stage, core_commit, vicar_commit):
+def prepare(stage, core_commit, vicar_commit, role_commits):
     binary = stage / "Armorial"
     core_target = f"releases/{core_commit[:12]}-{checksum(binary)[:12]}"
     core_release = CORE / core_target
@@ -265,25 +324,29 @@ def prepare(stage, core_commit, vicar_commit):
     if checksum(core_release / "Armorial") != checksum(binary):
         raise DeployError("Existing Core release does not match the supplied binary")
 
-    vicar_target = f"releases/{vicar_commit}"
+    archive = stage / "vicar-sdk.tar.gz"
+    metadata = {
+        "orchestrator": vicar_commit,
+        "roles": dict(zip(ROLES, role_commits, strict=True)),
+        "binaries": {role: checksum(stage / "bin" / role) for role in ROLES},
+        "sdk": checksum(archive),
+    }
+    manifest = json.dumps(metadata, sort_keys=True) + "\n"
+    digest = hashlib.sha256(manifest.encode()).hexdigest()
+    vicar_target = f"releases/{digest}"
     vicar_release = VICAR / vicar_target
     if not vicar_release.exists():
         with tempfile.TemporaryDirectory(prefix=".stage-", dir=VICAR / "releases") as temp:
-            source = Path(temp) / "source"
-            shutil.copytree(stage / "source", source)
-            os.chmod(temp, 0o755)
-            run("chown", "-R", "botbridge:botbridge", source)
-            npm = (RUNUSER, "-u", "botbridge", "--", NODE / "npm")
-            env = dict(os.environ, PATH=str(NODE) + ":/usr/bin:/bin", npm_config_cache=temp + "/npm-cache")
-            os.mkdir(temp + "/npm-cache")
-            shutil.chown(temp + "/npm-cache", "botbridge", "botbridge")
-            run(*npm, "ci", "--no-audit", "--no-fund", cwd=source, env=env)
-            run(*npm, "test", cwd=source, env=env)
-            run("chown", "-R", "root:root", source)
+            source = Path(temp) / "release"
+            source.mkdir(mode=0o755)
+            shutil.copytree(stage / "bin", source / "bin")
+            for role in ROLES:
+                (source / "bin" / role).chmod(0o755)
+            (source / "manifest.json").write_text(manifest)
             source.rename(vicar_release)
-    archive = stage / "vicar-sdk.tar.gz"
-    run("tar", "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner",
-        "-czf", archive, "-C", vicar_release / "sdk", "manifest.json", "src")
+    if (vicar_release / "manifest.json").read_text() != manifest or any(
+            checksum(vicar_release / "bin" / role) != metadata["binaries"][role] for role in ROLES):
+        raise DeployError("Existing Vicar release does not match the supplied binaries")
     return core_target, vicar_target, archive
 
 
@@ -353,8 +416,8 @@ def rollback_webui(template, state, manage, build, previous, target, archive, at
 
 
 def deploy(stage, core, template, state, manage, build, core_old, vicar_old):
-    core_commit, vicar_commit, webui_commit = revisions(stage)
-    core_target, vicar_target, archive = prepare(stage, core_commit, vicar_commit)
+    core_commit, vicar_commit, webui_commit, *role_commits = revisions(stage)
+    core_target, vicar_target, archive = prepare(stage, core_commit, vicar_commit, role_commits)
     webui_old = git(template, "rev-parse", "HEAD")
     remote = git(template, "ls-remote", "--exit-code", "origin", "refs/heads/104").split()[0]
     if remote != webui_commit:
@@ -381,6 +444,8 @@ def deploy(stage, core, template, state, manage, build, core_old, vicar_old):
         profile_changed = profile_lookup(core)
 
         if vicar_target != vicar_old:
+            install_unit(stage / "source/scripts/vicar-go@.service")
+
             def restore_vicar():
                 switch(VICAR, vicar_old)
                 for role in ("bridge", "mc", "ha"):
