@@ -74,7 +74,7 @@ for selection in 'Vicar-Armorial ha' 'Vicar-MC mc' 'Vicar-QQ bridge'; do
     cd "$checkout"
     go test ./...
     CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -tags netgo,osusergo \
-      -ldflags='-s -w -linkmode external -extldflags -static' -o "$work/bin/$role" "$package"
+      -ldflags='-s -w' -o "$work/bin/$role" "$package"
   )
 done
 

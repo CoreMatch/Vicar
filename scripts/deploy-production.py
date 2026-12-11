@@ -325,6 +325,10 @@ def prepare(stage, core_commit, vicar_commit, role_commits):
         raise DeployError("Existing Core release does not match the supplied binary")
 
     archive = stage / "vicar-sdk.tar.gz"
+    for role in ROLES:
+        libraries = run("ldd", stage / "bin" / role, capture=True, timeout=10)
+        if "not found" in libraries:
+            raise DeployError(f"The {role} binary needs an unavailable system library")
     metadata = {
         "orchestrator": vicar_commit,
         "roles": dict(zip(ROLES, role_commits, strict=True)),
