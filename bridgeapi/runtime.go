@@ -107,7 +107,7 @@ func OpenSQLite(filename, schema string) (*sql.DB, func() error, error) {
 	}
 	db.SetMaxOpenConns(1)
 	closeDB := func() error { return errors.Join(db.Close(), unlock()) }
-	if _, err := db.Exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"); err != nil {
+	if _, err := db.Exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"); err != nil {
 		_ = closeDB()
 		return nil, nil, err
 	}
