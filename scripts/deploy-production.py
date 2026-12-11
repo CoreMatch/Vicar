@@ -326,7 +326,8 @@ def prepare(stage, core_commit, vicar_commit, role_commits):
 
     archive = stage / "vicar-sdk.tar.gz"
     for role in ROLES:
-        libraries = run("ldd", stage / "bin" / role, capture=True, timeout=10)
+        libraries = run("ldd", stage / "bin" / role, capture=True, timeout=10,
+                        env=dict(os.environ, LC_ALL="C"))
         if "not found" in libraries:
             raise DeployError(f"The {role} binary needs an unavailable system library")
     metadata = {
@@ -342,8 +343,10 @@ def prepare(stage, core_commit, vicar_commit, role_commits):
     if not vicar_release.exists():
         with tempfile.TemporaryDirectory(prefix=".stage-", dir=VICAR / "releases") as temp:
             source = Path(temp) / "release"
-            source.mkdir(mode=0o755)
+            source.mkdir()
+            source.chmod(0o755)
             shutil.copytree(stage / "bin", source / "bin")
+            (source / "bin").chmod(0o755)
             for role in ROLES:
                 (source / "bin" / role).chmod(0o755)
             (source / "manifest.json").write_text(manifest)
