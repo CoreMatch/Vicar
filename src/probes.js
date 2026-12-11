@@ -18,7 +18,7 @@ const smoke = {
   profile: ['/sessionserver/session/minecraft/profile/00000000-0000-0000-0000-000000000000', 404,
     body => body?.error === 'ProfileNotFoundException'],
   join: ['/sessionserver/session/minecraft/hasJoined?username=ha_smoke_probe_zz9999&server=ha-smoke', 204],
-  skins: ['/texture/listpreview', 200, body => body?.success === true && Array.isArray(body.data)],
+  skins: ['/texture/listpreview', 200, body => body?.success === true && (Array.isArray(body.data) || Array.isArray(body.data?.items))],
   compat: ['/ha_smoke_probe_zz9999.json', 404, body => body?.error === 'user not found'],
 };
 
