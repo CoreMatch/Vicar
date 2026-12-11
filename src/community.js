@@ -13,19 +13,21 @@ const previewID = /^[A-Za-z0-9_-]{32}$/u;
 function panel(accountConfig, group, bound, pending) {
   const buttons = statusCommands.filter(({ id }) => Object.hasOwn(group.routes, id))
     .map(button => ({ ...button, enter: true, usage: '/' + button.command }));
+  const chat = accountConfig && group.chat?.enabled;
   const hints = [];
   if (pending) {
     buttons.push({ id: 'confirm', label: '提交口令', command: '确认 ', enter: false, usage: '/vicar 确认 8位绑定口令' });
     hints.push('打开绑定链接，在网页生成 8 位口令后提交。可发送 /vicar 绑定 重新获取链接。');
   } else if (bound) {
-    buttons.push({ id: 'unlink', label: '解除绑定', command: '解绑', enter: false, usage: '/vicar 解绑' });
-    hints.push('创建或切换角色后，可发送 /vicar 绑定 同步。');
+    buttons.push(
+      { id: 'sync', label: '同步角色', command: '绑定', enter: true, usage: '/vicar 绑定' },
+      { id: 'unlink', label: '解除绑定', command: '解绑', enter: false, usage: '/vicar 解绑' },
+    );
   } else if (accountConfig) {
     buttons.push({ id: 'bind', label: '绑定账号', command: '绑定', enter: true, usage: '/vicar 绑定' });
   }
-  if (bound?.profile) buttons.push({ id: 'skin', label: '旋转皮肤', command: '皮肤', enter: true, usage: '/vicar 皮肤' });
-  const chat = accountConfig && group.chat?.enabled;
-  if (bound && chat) buttons.push(
+  if (accountConfig) buttons.push({ id: 'skin', label: '旋转皮肤', command: '皮肤', enter: true, usage: '/vicar 皮肤' });
+  if (chat) buttons.push(
     { id: 'shout', label: '游戏喊话', command: '喊话 ', enter: false, usage: '/vicar 喊话 内容' },
     { id: 'whisper', label: '游戏私聊', command: '私聊 ', enter: false, usage: '/vicar 私聊 玩家名' },
   );
@@ -35,7 +37,8 @@ function panel(accountConfig, group, bound, pending) {
   for (let index = 0; index < buttons.length; index += 3) rows.push(buttons.slice(index, index + 3));
   const title = 'Vicar 操作面板';
   const hint = '发送 /vicar，或只 @机器人，即可打开面板。';
-  if (bound && chat) hints.push('喊话和私聊需补完参数再发送。');
+  if (accountConfig && !bound) hints.push(chat ? '完成绑定后可预览皮肤、喊话和私聊。' : '完成绑定后可预览皮肤。');
+  if (chat) hints.push('喊话填写内容。私聊填写玩家名，正文在网页发送。');
   if (chat) hints.push('Minecraft 内发送 /vicar qq 内容可向本群喊话。');
   return {
     kind: 'panel',
