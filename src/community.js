@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { createAccounts } from './accounts.js';
+import { createAccounts, shortBindingCodePattern } from './accounts.js';
 import { createChat } from './chat.js';
 import { statusCommands } from './commands.js';
 import { failure, fingerprint } from './http.js';
@@ -7,7 +7,7 @@ import { createSkins } from './skins.js';
 
 const commandPattern = /^(?:(?:vicar|bb)(?:[ \t]+|$))?(?:([^ \t]+)(?:[ \t]+(.+))?)?$/u;
 const commands = new Set(['帮助', '菜单', '绑定', '确认', '解绑', '皮肤', '喊话', '私聊']);
-const codePattern = /^[A-Za-z0-9_-]{16}$/u;
+const legacyCodePattern = /^[A-Za-z0-9_-]{16}$/u;
 const previewID = /^[A-Za-z0-9_-]{32}$/u;
 
 function panel(accounts, group) {
@@ -15,7 +15,7 @@ function panel(accounts, group) {
     .map(button => ({ ...button, enter: true, usage: '/' + button.command }));
   if (accounts) buttons.push(
     { id: 'bind', label: '绑定账号', command: '绑定', enter: true, usage: '/vicar 绑定' },
-    { id: 'confirm', label: '确认绑定', command: '确认 ', enter: false, usage: '/vicar 确认 网页确认码' },
+    { id: 'confirm', label: '提交绑定口令', command: '确认 ', enter: false, usage: '/vicar 确认 8位绑定口令' },
     { id: 'skin', label: '旋转皮肤', command: '皮肤', enter: true, usage: '/vicar 皮肤' },
     { id: 'unlink', label: '解除绑定', command: '解绑', enter: false, usage: '/vicar 解绑' },
   );
@@ -31,7 +31,7 @@ function panel(accounts, group) {
   const title = 'Vicar 操作面板';
   const hint = '发送 /vicar，或只 @机器人，即可打开面板。';
   const params = chat ? '喊话、私聊和绑定确认需补完参数再发送。'
-    : accounts ? '绑定确认需填入网页上的确认码。' : '';
+    : accounts ? '请在网页生成 8 位绑定口令，再回本群提交。' : '';
   const game = chat ? '\n\nMinecraft 内发送 /vicar qq 内容可向本群喊话。' : '';
   return {
     kind: 'panel',
@@ -84,7 +84,10 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
     if (['喊话', '私聊'].includes(command)) return '本群未开启 Minecraft 互喊。';
     if (!accounts) return '本群尚未配置 Armorial 绑定。';
     if (command === '绑定' && !args) return accounts.start(event.sender, destination);
-    if (command === '确认' && codePattern.test(args)) return accounts.confirm(event.sender, destination, args);
+    if (command === '确认') {
+      if (shortBindingCodePattern.test(args) || legacyCodePattern.test(args)) return accounts.confirm(event.sender, destination, args);
+      return '请发送 /vicar 确认 加上网页显示的 8 位绑定口令。';
+    }
     if (command === '解绑' && !args) {
       chat?.cancelWhisper(event.sender);
       return accounts.remove(event.sender);
@@ -117,14 +120,17 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
 
   return {
     admit(event, destination, text) {
-      const match = commandPattern.exec(text);
-      if (!match || !commands.has(match[1] ?? '帮助')) return false;
+      const mentionedCode = event.mentioned && shortBindingCodePattern.test(text) ? text : null;
+      const match = mentionedCode ? null : commandPattern.exec(text);
+      const command = mentionedCode ? '确认' : match?.[1] ?? '帮助';
+      if ((!mentionedCode && !match) || !commands.has(command)) return false;
       if (typeof event.sender !== 'string' || !event.sender || event.sender.length > 128 || event.content.length > 1024) return true;
       const sender = fingerprint(JSON.stringify([adapter.instance, event.sender]));
       const id = fingerprint(JSON.stringify([adapter.instance, event.group, event.id]));
       if (processing.size >= 8 || processing.has(sender) || recent.get(sender, clock() - 15_000).total >= 4
         || !see.run(id, sender, clock()).changes) return true;
-      const task = execute(event, destination, match[1] ?? '帮助', match[2]?.trim() ?? '')
+      const args = mentionedCode ?? match?.[2]?.trim() ?? '';
+      const task = execute(event, destination, command, args)
         .catch(error => {
           app.log.warn({ error_type: error.name }, 'Community command failed');
           return '暂时无法完成这条指令，请稍后再试。';

@@ -1,10 +1,12 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { boundedJSON, failure, fingerprint, plainText, success } from './http.js';
 
 const lifetime = 10 * 60_000;
 const linkPattern = /^[A-Za-z0-9_-]{32}$/u;
 const profilePattern = /^[a-f0-9]{32}$/u;
 const randomCode = bytes => randomBytes(bytes).toString('base64url');
+export const shortBindingCodePattern = /^[0-9]{8}$/u;
+const shortProof = (id, code) => fingerprint(`binding:${id}:${code}`);
 
 async function upstream(base, path, method, bearer) {
   const response = await fetch(base + path, {
@@ -47,27 +49,35 @@ export function createAccounts({ app, db, config, instance, clock }) {
   const clearRequest = db.prepare('DELETE FROM qq_binding_request WHERE instance=? AND sender=?');
   const putRequest = db.prepare('INSERT INTO qq_binding_request VALUES (?,?,?,?,?)');
   const findRequest = db.prepare('SELECT * FROM qq_binding_request WHERE id=? AND instance=? AND expires>?');
+  const findPending = db.prepare('SELECT id FROM qq_binding_request WHERE instance=? AND sender=? AND destination=? AND expires>?');
   const countCandidates = db.prepare('SELECT count(*) AS total FROM qq_binding_candidate WHERE request_id=? AND uid<>?');
+  const findProof = db.prepare('SELECT 1 FROM qq_binding_candidate WHERE proof=?');
   const putCandidate = db.prepare(`INSERT INTO qq_binding_candidate VALUES (?,?,?,?,?)
     ON CONFLICT(request_id,uid) DO UPDATE SET proof=excluded.proof,name=excluded.name,profile=excluded.profile`);
-  const getCandidate = db.prepare(`SELECT c.uid,c.name,c.profile FROM qq_binding_candidate c JOIN qq_binding_request r ON c.request_id=r.id
-    WHERE c.proof=? AND r.instance=? AND r.sender=? AND r.destination=? AND r.expires>?`);
+  const getCandidate = db.prepare('SELECT uid,name,profile FROM qq_binding_candidate WHERE proof=? AND request_id=?');
   const saveBinding = db.prepare(`INSERT INTO qq_binding VALUES (?,?,?,?,?)
     ON CONFLICT(instance,sender) DO UPDATE SET uid=excluded.uid,name=excluded.name,profile=excluded.profile`);
 
-  const saveCandidate = db.transaction((id, candidate) => {
-    if (!findRequest.get(id, instance, clock())) return null;
+  const saveCandidate = db.transaction((id, candidate, shortCode) => {
+    const pending = findRequest.get(id, instance, clock());
+    if (!pending) return null;
     if (countCandidates.get(id, candidate.uid).total >= 8) return null;
-    const code = randomCode(12);
-    putCandidate.run(id, fingerprint(code), candidate.uid, candidate.name, candidate.profile);
-    return code;
+    let code, proof;
+    do {
+      code = shortCode ? String(randomInt(100_000_000)).padStart(8, '0') : randomCode(12);
+      proof = shortCode ? shortProof(id, code) : fingerprint(code);
+    } while (findProof.get(proof));
+    putCandidate.run(id, proof, candidate.uid, candidate.name, candidate.profile);
+    return { confirmation: code, username: candidate.name, ...(shortCode && { expires_at: new Date(pending.expires).toISOString() }) };
   });
 
   app.post('/v1/bindings/claim', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     const { authorization } = request.headers;
-    const { ticket } = request.body ?? {};
-    if (typeof ticket !== 'string' || !linkPattern.test(ticket) || Object.keys(request.body).length !== 1) {
+    const body = request.body ?? {};
+    const { ticket, short_code: shortCode = false } = body;
+    if (typeof ticket !== 'string' || !linkPattern.test(ticket) || typeof shortCode !== 'boolean'
+      || Object.keys(body).some(key => key !== 'ticket' && key !== 'short_code')) {
       return failure(reply, 400, 'invalid_request', 'Invalid binding link');
     }
     const id = fingerprint(ticket);
@@ -82,9 +92,9 @@ export function createAccounts({ app, db, config, instance, clock }) {
     if (profile !== null && !profilePattern.test(profile)) throw new Error('Invalid game profile');
     const name = plainText(user.username);
     if (!name || /\n/u.test(name) || [...name].length > 64) throw new Error('Invalid account name');
-    const code = saveCandidate(id, { uid: user.uid, name, profile });
-    if (!code) return failure(reply, 404, 'botbridge_binding_expired', 'Get a new binding link');
-    return success(reply, { confirmation: code, username: name });
+    const result = saveCandidate(id, { uid: user.uid, name, profile }, shortCode);
+    if (!result) return failure(reply, 404, 'botbridge_binding_expired', 'Get a new binding link');
+    return success(reply, result);
   });
 
   return {
@@ -93,11 +103,14 @@ export function createAccounts({ app, db, config, instance, clock }) {
       clearRequest.run(instance, sender);
       const ticket = randomCode(24);
       putRequest.run(fingerprint(ticket), instance, sender, destination, clock() + lifetime);
-      return `打开链接登录 Armorial，再把网页显示的确认指令发到这个群（链接 10 分钟有效）：\n${config.panelURL}#${ticket}`;
+      return `打开链接登录 Armorial，生成 8 位绑定口令。请在 10 分钟内回到本群 @Vicar 并发出口令，也可发送网页上的绑定指令：\n${config.panelURL}#${ticket}`;
     }),
     confirm: db.transaction((sender, destination, code) => {
-      const candidate = getCandidate.get(fingerprint(code), instance, sender, destination, clock());
-      if (!candidate) return '确认码无效或已过期。请发送 /vicar 绑定 重新开始。';
+      const pending = findPending.get(instance, sender, destination, clock());
+      const candidate = pending && getCandidate.get(
+        shortBindingCodePattern.test(code) ? shortProof(pending.id, code) : fingerprint(code), pending.id,
+      );
+      if (!candidate) return '绑定口令无效或已过期。请发送 /vicar 绑定 重新开始。';
       const existing = bound.get(instance, sender);
       if (existing && existing.uid !== candidate.uid) return '请先发送 /vicar 解绑，再绑定其他 Armorial 账号。';
       const previousOwner = owner.get(instance, candidate.uid);

@@ -124,6 +124,53 @@ test('QQ help shows the group’s available actions and falls back to manual ins
   assert.equal(rich.sent.has('rich'), false);
 });
 
+test('WebUI binding codes expire and can only be redeemed by the QQ sender in the originating group', async t => {
+  const { accounts } = await fixture(t);
+  const bridge = harness({ accounts });
+  t.after(() => bridge.app.close());
+  const start = async id => {
+    bridge.receive(id, '/vicar 绑定');
+    const message = await bridge.reply(id);
+    assert.match(message, /生成 8 位绑定口令/u);
+    return new URL(message.split('\n').at(-1)).hash.slice(1);
+  };
+  const claim = async ticket => {
+    const response = await bridge.post('bindings/claim', { ticket, short_code: true }, 'alice');
+    assert.equal(response.statusCode, 200);
+    const data = response.json().data;
+    assert.match(data.confirmation, /^[0-9]{8}$/u);
+    assert.equal(data.username, 'Alice');
+    assert.equal(typeof data.expires_at, 'string');
+    return data;
+  };
+
+  const expiredTicket = await start('expired-start');
+  const expired = await claim(expiredTicket);
+  bridge.advance(600_000);
+  bridge.receive('expired', '/vicar 确认 ' + expired.confirmation);
+  assert.match(await bridge.reply('expired'), /过期/u);
+
+  const ticket = await start('start');
+  const first = await claim(ticket);
+  const current = await claim(ticket);
+  assert.notEqual(first.confirmation, current.confirmation);
+  assert.equal(first.expires_at, current.expires_at);
+  assert.equal(Date.parse(current.expires_at) - Date.parse(expired.expires_at), 600_000);
+  bridge.receive('plain', current.confirmation);
+  bridge.receive('wrong-sender', current.confirmation, 'eveQQ', 'group', true);
+  assert.match(await bridge.reply('wrong-sender'), /无效/u);
+  assert.equal(bridge.sent.has('plain'), false);
+  bridge.receive('wrong-group', current.confirmation, 'aliceQQ', 'another-group', true);
+  assert.match(await bridge.reply('wrong-group'), /无效/u);
+  bridge.receive('replaced', '/vicar 确认 ' + first.confirmation);
+  assert.match(await bridge.reply('replaced'), /无效/u);
+  bridge.advance(16_000);
+  bridge.receive('confirm', current.confirmation, 'aliceQQ', 'group', true);
+  assert.match(await bridge.reply('confirm'), /绑定完成/u);
+  bridge.receive('replay', '/vicar 确认 ' + current.confirmation);
+  assert.match(await bridge.reply('replay'), /无效/u);
+});
+
 test('verified QQ binding survives restart and previews render a looping GIF with a QQ-safe link', async t => {
   const { accounts, requests } = await fixture(t);
   const root = await mkdtemp(join(tmpdir(), 'vicar-community-'));
