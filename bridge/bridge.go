@@ -162,7 +162,8 @@ func (b *service) workerError(err error) {
 }
 
 func (b *service) admit(event Event) {
-	if b.ctx.Err() != nil || !b.healthy.Load() || event.Bot || !event.Plain || event.ID == "" || strings.ContainsAny(event.Content, "\r\n") {
+	if b.ctx.Err() != nil || !b.healthy.Load() || event.Bot || (!event.Plain && !event.Quoted) ||
+		event.ID == "" || strings.ContainsAny(event.Content, "\r\n") {
 		return
 	}
 	destination, ok := b.byGroup[event.Group]
@@ -171,6 +172,9 @@ func (b *service) admit(event Event) {
 	}
 	text := strings.Trim(event.Content, " \t")
 	canForward := event.Mentioned && text != "" && !strings.HasPrefix(text, "/")
+	if event.Quoted && !canForward {
+		return
+	}
 	switch {
 	case text == "/vicar" || (event.Mentioned && text == ""):
 		text = "帮助"
@@ -179,7 +183,7 @@ func (b *service) admit(event Event) {
 	case !event.Mentioned || text == "/":
 		return
 	}
-	if b.feature != nil && b.feature.Admit(event, destination, text) {
+	if !event.Quoted && b.feature != nil && b.feature.Admit(event, destination, text) {
 		return
 	}
 	var command string
@@ -193,7 +197,7 @@ func (b *service) admit(event Event) {
 	}
 	group := b.config.Groups[destination]
 	name := group.Routes[command]
-	if name == "" {
+	if name == "" || event.Quoted {
 		if fallback, ok := b.feature.(MentionFallback); ok && command == "" && canForward {
 			fallback.AdmitMention(event, destination, text)
 		}

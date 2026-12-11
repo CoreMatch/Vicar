@@ -9,13 +9,16 @@ import (
 )
 
 type Event struct {
-	Group     string
-	ID        string
-	Sender    string
-	Content   string
-	Bot       bool
-	Plain     bool
-	Mentioned bool
+	Group        string
+	ID           string
+	Sender       string
+	Content      string
+	MessageIndex string
+	Reference    string
+	Bot          bool
+	Plain        bool
+	Quoted       bool
+	Mentioned    bool
 }
 
 type Delivery struct {
@@ -61,7 +64,7 @@ type Feature interface {
 
 type FeatureRegistrar func(Dependencies) (Feature, error)
 
-// MentionFallback optionally handles plain bot mentions after command routing.
+// MentionFallback optionally handles plain or quoted text mentions after command routing.
 type MentionFallback interface {
 	AdmitMention(event Event, destination, text string)
 }

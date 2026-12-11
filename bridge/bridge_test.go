@@ -35,7 +35,11 @@ func TestMentionFallbackRunsAfterCommands(t *testing.T) {
 	s.admit(Event{Group: "group", ID: "message", Content: "普通群聊", Plain: true})
 	s.admit(Event{Group: "group", ID: "message", Content: "附件", Mentioned: true})
 	s.admit(Event{Group: "group", ID: "message", Content: "机器人", Plain: true, Mentioned: true, Bot: true})
-	if len(feature.texts) != 1 || feature.texts[0] != "你好" {
+	s.admit(Event{Group: "group", ID: "message", Content: "引用追问", Quoted: true, Mentioned: true})
+	s.admit(Event{Group: "group", ID: "message", Content: "", Quoted: true, Mentioned: true})
+	s.admit(Event{Group: "group", ID: "message", Content: "/bind", Quoted: true, Mentioned: true})
+	s.admit(Event{Group: "group", ID: "message", Content: "ha status", Quoted: true, Mentioned: true})
+	if len(feature.texts) != 2 || feature.texts[0] != "你好" || feature.texts[1] != "引用追问" {
 		t.Fatalf("unexpected fallback messages: %q", feature.texts)
 	}
 }
