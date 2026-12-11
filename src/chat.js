@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { armorialUser } from './accounts.js';
 import { authorized, failure, fingerprint, keyPattern, plainText, success } from './http.js';
+import { message } from './i18n.js';
 
 const playerPattern = /^[A-Za-z0-9_]{1,16}$/u;
 const ticketPattern = /^[A-Za-z0-9_-]{32}$/u;
@@ -134,21 +135,21 @@ export function createChat({ app, db, groups, accounts, accountConfig, instance,
   return {
     shout(destination, bound, value) {
       const text = maxText(value);
-      if (!text) return '用法：/vicar 喊话 内容（最多 200 字）';
+      if (!text) return message('shoutUsage');
       const problem = enqueue(destination, bound.name, null, text);
-      if (problem === 'offline') return 'Minecraft 聊天暂未连接，请稍后再试。';
-      if (problem === 'busy') return '消息太多，请稍后再试。';
-      return '已排队发送到 Minecraft。';
+      if (problem === 'offline') return message('chatOffline');
+      if (problem === 'busy') return message('chatBusy');
+      return message('shoutQueued');
     },
     whisper: db.transaction((destination, sender, bound, target) => {
-      if (!playerPattern.test(target)) return '用法：/vicar 私聊 玩家名。请在打开的网页里输入私聊内容。';
+      if (!playerPattern.test(target)) return message('whisperUsage');
       const problem = unavailable(destination, target);
-      if (problem === 'offline') return 'Minecraft 聊天暂未连接，请稍后再试。';
-      if (problem === 'player_offline') return '该玩家当前不在线，请核对玩家名。';
+      if (problem === 'offline') return message('chatOffline');
+      if (problem === 'player_offline') return message('playerOffline');
       removeOtherTickets.run(instance, sender);
       const ticket = randomBytes(24).toString('base64url');
       storeTicket.run(fingerprint(ticket), instance, sender, bound.uid, destination, target, clock() + 5 * 60_000);
-      return `请使用已绑定的 Armorial 账号打开链接，在网页输入私聊内容（5 分钟有效）：\n${accountConfig.panelURL}#whisper.${ticket}`;
+      return message('whisperLink', { link: `${accountConfig.panelURL}#whisper.${ticket}` });
     }),
     cancelWhisper: sender => removeOtherTickets.run(instance, sender),
     cleanup: now => { expireInbox.run(now); cleanTickets.run(now); },

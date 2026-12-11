@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { createClient } from 'redis';
 import { boundedBody, boundedJSON } from './http.js';
+import { message } from './i18n.js';
 
 function render(png, model, cape) {
   return new Promise((resolve, reject) => {
@@ -64,7 +65,7 @@ export function createSkins(config, log) {
         const response = await request('/sessionserver/session/minecraft/profile/' + profile);
         if (response.status === 404 || response.status === 204) {
           await response.body?.cancel();
-          return '找不到 Minecraft 角色。请检查 Armorial 当前的默认角色后重试。';
+          return message('profileNotFound');
         }
         if (!response.ok) {
           await response.body?.cancel();
@@ -77,13 +78,13 @@ export function createSkins(config, log) {
         textures = value && JSON.parse(Buffer.from(value, 'base64').toString('utf8'))?.textures;
       } catch (error) {
         log.warn({ error_type: error.name }, 'Skin profile lookup failed');
-        return '暂时无法读取 Minecraft 角色的皮肤资料，请稍后重试。';
+        return message('skinProfileFailed');
       }
       const skin = textures?.SKIN;
-      if (!skin) return '你的默认 Minecraft 角色还没有设置皮肤。请先在 Armorial 设置皮肤，再发送 /vicar 皮肤。';
+      if (!skin) return message('noSkin');
       // Resolve only a texture ID from the profile; all downloads use the configured service.
       const hash = textureHash(skin);
-      if (!hash) return '当前皮肤的材质地址无法用于预览。请在 Armorial 重新设置皮肤后再试。';
+      if (!hash) return message('invalidSkinURL');
       const hint = skin.metadata?.model;
       const model = hint === 'slim' || hint === 'default' ? hint : 'auto';
       const capeHash = textureHash(textures.CAPE);
@@ -91,11 +92,11 @@ export function createSkins(config, log) {
       if (!inFlight.has(key)) inFlight.set(key, generate(key, hash, model, capeHash).finally(() => inFlight.delete(key)));
       try {
         const gif = await inFlight.get(key);
-        if (gif === null) return '当前皮肤的材质文件已找不到。请在 Armorial 重新设置皮肤后再试。';
+        if (gif === null) return message('missingSkin');
         return { gif };
       } catch (error) {
         log.warn({ error_type: error.name }, 'Skin preview generation failed');
-        return '暂时无法生成旋转皮肤预览，请稍后重试。';
+        return message('previewFailed');
       }
     },
     close() { if (redis?.isOpen) redis.destroy(); },

@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { PNG } from 'pngjs';
 import { createBridge } from '../src/bridge.js';
+import { createIntegration } from '../src/integration.js';
 import { renderSkin } from '../src/skin-render.js';
 
 const profile = 'a'.repeat(32);
@@ -110,7 +111,7 @@ function harness(config, panelStatus = 'failed') {
     receive('wrong-sender', '/vicar 确认 ' + confirmation, 'eveQQ');
     assert.match(await reply('wrong-sender'), /无效/u);
     receive('wrong-group', '/vicar 确认 ' + confirmation, 'aliceQQ', 'another-group');
-    assert.match(await reply('wrong-group'), /无效/u);
+    assert.match(await reply('wrong-group'), /无效|invalid or expired/u);
     now += 16_000;
     receive('confirm', '/vicar 确认 ' + confirmation);
     assert.match(await reply('confirm'), /绑定完成/u);
@@ -219,7 +220,8 @@ test('QQ previews use the current default profile without requesting a new bindi
   const [unlink] = accountActions(boundPanel);
   assert.equal(unlink.enter, false);
   assert.match(boundPanel.text, /\/vicar 解绑/u);
-  assert.ok(!requests.includes('/oauth/token'));
+  assert.ok(requests.includes('/oauth/token'));
+  assert.ok(!requests.includes('/admin/default-profile/' + coreUUID));
   bridge.advance(16_000);
   bridge.receive('preview-before-change', '/vicar 皮肤');
   await bridge.reply('preview-before-change');
@@ -325,6 +327,51 @@ test('QQ skin commands distinguish an unset skin from failures reading or genera
   await send('invalid-texture', /无法生成旋转皮肤预览/u);
   overrides.set('/admin/default-profile/' + coreUUID, [{}, 503]);
   await send('default-profile-unavailable', /无法查询 Armorial 的默认 Minecraft 角色/u);
+});
+
+test('QQ replies follow the linked account locale and fall back to the destination locale', async t => {
+  const { accounts, overrides, requests } = await fixture(t);
+  const integration = createIntegration({
+    config: { role: 'mc', database: ':memory:', destination: 'community', commandToken: 'command' },
+    checks: [{ id: 'mc.health', interval: 30_000, probe: async () => ({ ok: true, online: 3 }) }],
+  });
+  t.after(() => integration.close());
+  const url = await integration.listen({ port: 0, host: '127.0.0.1' });
+  const bridge = harness({
+    source: 'urn:vicar:locale-test',
+    accounts: { ...accounts, profileLookup: { clientId: 'vicar', clientSecret: 'secret' } },
+    services: { mc: { commandURL: url + '/v1/commands', commandToken: 'command' } },
+    groups: {
+      community: { externalId: 'group', routes: { 'mc.status': 'mc' } },
+      second: { externalId: 'another-group', routes: {}, locale: 'en' },
+    },
+  });
+  t.after(() => bridge.app.close());
+  await bridge.bind();
+  const identityPath = '/services/users/by-uid/1';
+  const before = requests.filter(path => path === identityPath).length;
+  overrides.set(identityPath, [{ success: true, data: { uuid: coreUUID, locale: 'en' } }]);
+  overrides.set('/sessionserver/session/minecraft/profile/' + profile, [{ id: profile, properties: [] }]);
+  bridge.advance(31_000);
+  bridge.receive('en-help', '/vicar help');
+  assert.match(await bridge.reply('en-help'), /Vicar command menu/u);
+  assert.equal(bridge.panels.get('en-help').rows.flat().find(button => button.id === 'skin').command, 'skin');
+  bridge.receive('en-skin', '/vicar 皮肤');
+  assert.match(await bridge.reply('en-skin'), /has no skin set/u);
+  bridge.receive('en-status', '/mc status');
+  assert.match(await bridge.reply('en-status'), /Minecraft server entry point/u);
+  assert.equal(requests.filter(path => path === identityPath).length, before + 1);
+
+  overrides.set(identityPath, [{ success: true, data: { uuid: coreUUID, locale: 'zh-CN' } }]);
+  bridge.advance(31_000);
+  bridge.receive('zh-skin', '/vicar skin', 'aliceQQ', 'another-group');
+  assert.match(await bridge.reply('zh-skin'), /还没有设置皮肤/u);
+  overrides.set(identityPath, [{}, 503]);
+  bridge.advance(31_000);
+  bridge.receive('fallback-bound', '/vicar help', 'aliceQQ', 'another-group');
+  assert.match(await bridge.reply('fallback-bound'), /Vicar command menu/u);
+  bridge.receive('fallback-guest', '/vicar skin', 'eveQQ', 'another-group');
+  assert.match(await bridge.reply('fallback-guest'), /Link your Armorial account/u);
 });
 
 test('chat is opt-in, QQ commands require a slash or an @, and whispers are scoped to the bound user and one player', async t => {

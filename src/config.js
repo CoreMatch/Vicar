@@ -1,5 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { destinationPattern } from './http.js';
+import { defaultLocale, supportedLocale } from './i18n.js';
+
+function locale(value = defaultLocale) {
+  if (!supportedLocale(value)) throw new Error('Expected locale zh-CN or en');
+  return value;
+}
 
 function required(value, label) {
   if (typeof value !== 'string' || !value.trim() || value.trim() !== value) throw new Error(`Invalid ${label}`);
@@ -63,7 +69,7 @@ export function loadConfig(role, path) {
       if (group.chat !== undefined && typeof group.chat?.enabled !== 'boolean') throw new Error('Expected an explicit chat enabled flag');
       if (group.chat?.enabled && !accounts) throw new Error('Chat relay needs Armorial account binding');
       const chat = group.chat?.enabled ? { enabled: true, token: token(group.chat.tokenEnv) } : undefined;
-      return [name, { routes: group.routes, externalId: environment(group.externalIdEnv, 'QQ group OpenID'), chat }];
+      return [name, { routes: group.routes, externalId: environment(group.externalIdEnv, 'QQ group OpenID'), chat, locale: locale(group.locale) }];
     }));
     const ids = Object.values(groups).map(group => group.externalId);
     if (!ids.length || new Set(ids).size !== ids.length) throw new Error('Configure unique QQ groups');
@@ -84,5 +90,5 @@ export function loadConfig(role, path) {
   if (commandToken === producerToken) throw new Error('Configure independent directional credentials');
   const target = role === 'mc' ? { host: required(raw.target.host, 'Minecraft host'), port: port(raw.target.port) }
     : Object.fromEntries(['armorial', 'profile', 'join', 'skins', 'compat'].map(name => [name, url(raw.targets[name], true)]));
-  return { ...common, target, commandToken, producerToken, destination, bridgeURL: url(raw.bridgeURL) };
+  return { ...common, target, commandToken, producerToken, destination, locale: locale(raw.locale), bridgeURL: url(raw.bridgeURL) };
 }

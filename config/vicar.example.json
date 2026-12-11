@@ -26,6 +26,7 @@
   "groups": {
     "community": {
       "externalIdEnv": "QQ_GROUP_OPENID",
+      "locale": "zh-CN",
       "chat": { "enabled": false, "tokenEnv": "MC_CHAT_TOKEN" },
       "routes": { "mc.status": "mc", "ha.status": "ha" }
     }

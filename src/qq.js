@@ -1,5 +1,6 @@
 import { QQBot } from '@tencent-connect/qqbot-nodejs';
 import { ApiError } from '@tencent-connect/qqbot-nodejs/protocol';
+import { translate } from './i18n.js';
 
 const groupEvents = new Set(['GROUP_MESSAGE_CREATE', 'GROUP_AT_MESSAGE_CREATE']);
 
@@ -39,7 +40,7 @@ export function createQQAdapter({ appId, appSecret }, report = () => {}) {
     ready: () => connected,
     start: () => bot.start(),
     stop: () => bot.stop(),
-    async sendPanel(group, { markdown, rows }, replyId) {
+    async sendPanel(group, { markdown, rows, locale }, replyId) {
       const keyboardRows = rows.map(row => ({
         buttons: row.map(({ id, label, command, enter, url }) => ({
           id,
@@ -47,7 +48,7 @@ export function createQQAdapter({ appId, appSecret }, report = () => {}) {
           action: {
             ...(url ? { type: 0, data: url } : { type: 2, data: command, enter }),
             permission: { type: 2 },
-            unsupport_tips: url ?? `请手动 @机器人并输入 ${command.trim()}`,
+            unsupport_tips: url ?? translate(locale, 'manualCommand', { command: command.trim() }),
           },
         })),
       }));

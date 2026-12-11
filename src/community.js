@@ -3,44 +3,54 @@ import { createAccounts, shortBindingCodePattern } from './accounts.js';
 import { createChat } from './chat.js';
 import { statusCommands } from './commands.js';
 import { failure, fingerprint } from './http.js';
+import { defaultLocale, message, translate } from './i18n.js';
 import { createSkins } from './skins.js';
 
 const commandPattern = /^(?:(?:vicar|bb)(?:[ \t]+|$))?(?:([^ \t]+)(?:[ \t]+(.+))?)?$/u;
-const commands = new Set(['帮助', '菜单', '绑定', '同步', '确认', '解绑', '皮肤', '喊话', '私聊']);
+const aliases = new Map([
+  ['帮助', 'help'], ['菜单', 'help'], ['绑定', 'bind'], ['同步', 'skin'], ['确认', 'confirm'],
+  ['解绑', 'unlink'], ['皮肤', 'skin'], ['喊话', 'shout'], ['私聊', 'whisper'],
+  ['help', 'help'], ['menu', 'help'], ['bind', 'bind'], ['sync', 'skin'], ['confirm', 'confirm'],
+  ['unlink', 'unlink'], ['skin', 'skin'], ['shout', 'shout'], ['whisper', 'whisper'],
+]);
 const legacyCodePattern = /^[A-Za-z0-9_-]{16}$/u;
 const previewID = /^[A-Za-z0-9_-]{32}$/u;
 
-function panel(accountConfig, group, bound, pending) {
+function panel(accountConfig, group, bound, pending, locale) {
+  const t = (key, values) => translate(locale, key, values);
   const buttons = statusCommands.filter(({ id }) => Object.hasOwn(group.routes, id))
-    .map(button => ({ ...button, enter: true, usage: '/' + button.command }));
+    .map(({ id, command, label }) => ({ id, command, label: t(label), enter: true, usage: '/' + command }));
+  const button = (id, label, chinese, enter, argument) => {
+    const command = locale === 'en' ? id : chinese;
+    return { id, label: t(label), command: argument ? command + ' ' : command, enter,
+      usage: '/vicar ' + command + (argument ? ' ' + t(argument) : '') };
+  };
   const chat = accountConfig && group.chat?.enabled;
   const hints = [];
   if (pending && !bound) {
-    buttons.push({ id: 'confirm', label: '提交口令', command: '确认 ', enter: false, usage: '/vicar 确认 8位绑定口令' });
-    hints.push('打开刚收到的链接，在网页生成 8 位口令后提交。可发送 /vicar 绑定 重新获取链接。');
+    buttons.push(button('confirm', 'confirmLabel', '确认', false, 'codeArgument'));
+    hints.push(t('pendingHint'));
   } else if (bound) {
-    buttons.push({ id: 'unlink', label: '解除绑定', command: '解绑', enter: false, usage: '/vicar 解绑' });
+    buttons.push(button('unlink', 'unlinkLabel', '解绑', false));
   } else if (accountConfig) {
-    buttons.push({ id: 'bind', label: '绑定账号', command: '绑定', enter: true, usage: '/vicar 绑定' });
+    buttons.push(button('bind', 'bindLabel', '绑定', true));
   }
-  if (accountConfig) buttons.push({ id: 'skin', label: '旋转皮肤', command: '皮肤', enter: true, usage: '/vicar 皮肤' });
+  if (accountConfig) buttons.push(button('skin', 'skinLabel', '皮肤', true));
   if (chat) buttons.push(
-    { id: 'shout', label: '游戏喊话', command: '喊话 ', enter: false, usage: '/vicar 喊话 内容' },
-    { id: 'whisper', label: '游戏私聊', command: '私聊 ', enter: false, usage: '/vicar 私聊 玩家名' },
+    button('shout', 'shoutLabel', '喊话', false, 'textArgument'),
+    button('whisper', 'whisperLabel', '私聊', false, 'playerArgument'),
   );
-  if (accountConfig) buttons.push({ id: 'armorial', label: '网页面板', url: accountConfig.panelURL, usage: accountConfig.panelURL });
+  if (accountConfig) buttons.push({ id: 'armorial', label: t('webPanel'), url: accountConfig.panelURL, usage: accountConfig.panelURL });
 
   const rows = [];
   for (let index = 0; index < buttons.length; index += 3) rows.push(buttons.slice(index, index + 3));
-  const title = 'Vicar 操作面板';
-  const hint = '发送 /vicar，或只 @机器人，即可打开面板。';
-  if (accountConfig && !bound) hints.push(chat ? '完成绑定后可预览皮肤、喊话和私聊。' : '完成绑定后可预览皮肤。');
-  if (chat) hints.push('喊话填写内容。私聊填写玩家名，正文在网页发送。');
-  if (chat) hints.push('Minecraft 内发送 /vicar qq 内容可向本群喊话。');
+  const title = t('panelTitle');
+  if (accountConfig && !bound) hints.push(t(chat ? 'boundChatHint' : 'boundSkinHint'));
+  if (chat) hints.push(t('chatHint'), t('relayHint'));
   return {
-    kind: 'panel',
-    markdown: [`**${title}**`, '点选下方按钮。', ...hints].join('\n\n'),
-    text: [title, hint, ...buttons.map(button => `${button.label}　${button.usage}`), ...hints].join('\n'),
+    kind: 'panel', locale,
+    markdown: [`**${title}**`, t('chooseButton'), ...hints].join('\n\n'),
+    text: [title, t('panelHint'), ...buttons.map(button => `${button.label}　${button.usage}`), ...hints].join('\n'),
     rows,
   };
 }
@@ -77,46 +87,43 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
       .type('image/gif').send(preview.gif);
   });
 
-  async function execute(event, destination, command, args) {
+  async function execute(event, destination, command, args, bound, locale) {
     const group = groups.get(destination);
-    if (command === '帮助' || command === '菜单') {
-      const bound = accounts?.get(event.sender);
+    if (command === 'help') {
       const pending = accounts?.hasPending(event.sender, destination);
-      return panel(accountConfig, group, bound, pending);
+      return panel(accountConfig, group, bound, pending, locale);
     }
-    if (chat && group.chat?.enabled && ['喊话', '私聊'].includes(command)) {
-      const bound = accounts.get(event.sender);
-      if (!bound) return '请先发送 /vicar 绑定。';
-      return command === '喊话' ? chat.shout(destination, bound, args) : chat.whisper(destination, event.sender, bound, args);
+    if (command === 'shout' || command === 'whisper') {
+      if (!chat || !group.chat?.enabled) return message('chatDisabled');
+      if (!bound) return message('bindFirst');
+      return command === 'shout' ? chat.shout(destination, bound, args) : chat.whisper(destination, event.sender, bound, args);
     }
-    if (['喊话', '私聊'].includes(command)) return '本群未开启 Minecraft 互喊。';
-    if (!accounts) return '本群尚未配置 Armorial 绑定。';
-    if (command === '绑定' && !args) return accounts.start(event.sender, destination);
-    if (command === '确认') {
+    if (!accounts) return message('bindingDisabled');
+    if (command === 'bind' && !args) return accounts.start(event.sender, destination);
+    if (command === 'confirm') {
       if (shortBindingCodePattern.test(args) || legacyCodePattern.test(args)) return accounts.confirm(event.sender, destination, args);
-      return '请发送 /vicar 确认 加上网页显示的 8 位口令。';
+      return message('confirmUsage');
     }
-    if (command === '解绑' && !args) {
+    if (command === 'unlink' && !args) {
       chat?.cancelWhisper(event.sender);
       return accounts.remove(event.sender);
     }
-    if (!['皮肤', '同步'].includes(command) || args) return '请发送 /vicar 帮助 查看用法。';
-    const bound = accounts.get(event.sender);
-    if (!bound) return '请先发送 /vicar 绑定。';
+    if (command !== 'skin' || args) return message('helpUsage');
+    if (!bound) return message('bindFirst');
     let profile;
     try {
       profile = await accounts.currentProfile(bound);
     } catch (error) {
       app.log.warn({ error_type: error.name }, 'Default Minecraft profile lookup failed');
-      return '暂时无法查询 Armorial 的默认 Minecraft 角色，请稍后重试。';
+      return message('defaultProfileFailed');
     }
-    if (!profile) return '当前 Armorial 账号没有默认 Minecraft 角色。请先在 Armorial 创建角色。';
+    if (!profile) return message('noDefaultProfile');
     return skins.preview(profile);
   }
 
-  async function reply(event, result) {
-    if (typeof result === 'string') {
-      await adapter.send(event.group, result, event.id);
+  async function reply(event, result, locale) {
+    if (result.kind === 'message') {
+      await adapter.send(event.group, translate(locale, result.key, result.values), event.id);
       return;
     }
     if (result.kind === 'panel') {
@@ -128,29 +135,40 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
     storePreview.run(fingerprint(id), result.gif, clock() + 10 * 60_000);
     capPreviews.run();
     const link = new URL(accountConfig.panelURL + '/v1/skin-previews/' + id + '.gif').href;
-    const caption = '旋转皮肤 GIF：' + link;
+    const caption = translate(locale, 'previewLink', { link });
     const delivered = await adapter.sendGIF?.(event.group, result.gif, event.id, caption);
     if (delivered?.status !== 'delivered') await adapter.send(event.group, caption, event.id);
   }
 
   return {
+    async localeFor(sender, fallback) {
+      const bound = typeof sender === 'string' && sender.length <= 128 ? accounts?.get(sender) : undefined;
+      return await accounts?.preferredLocale(bound) ?? fallback;
+    },
     admit(event, destination, text) {
       const mentionedCode = event.mentioned && shortBindingCodePattern.test(text) ? text : null;
       const match = mentionedCode ? null : commandPattern.exec(text);
-      const command = mentionedCode ? '确认' : match?.[1] ?? '帮助';
-      if ((!mentionedCode && !match) || !commands.has(command)) return false;
+      const command = mentionedCode ? 'confirm' : match && aliases.get(match[1] ?? '帮助');
+      if (!command) return false;
       if (typeof event.sender !== 'string' || !event.sender || event.sender.length > 128 || event.content.length > 1024) return true;
       const sender = fingerprint(JSON.stringify([adapter.instance, event.sender]));
       const id = fingerprint(JSON.stringify([adapter.instance, event.group, event.id]));
       if (processing.size >= 8 || processing.has(sender) || recent.get(sender, clock() - 15_000).total >= 4
         || !see.run(id, sender, clock()).changes) return true;
       const args = mentionedCode ?? match?.[2]?.trim() ?? '';
-      const task = execute(event, destination, command, args)
+      let locale = groups.get(destination).locale ?? defaultLocale;
+      const task = Promise.resolve().then(async () => {
+        const bound = accounts?.get(event.sender);
+        locale = await accounts?.preferredLocale(bound) ?? locale;
+        const result = await execute(event, destination, command, args, bound, locale);
+        if (!bound && command === 'confirm') locale = await accounts?.preferredLocale(accounts.get(event.sender)) ?? locale;
+        return result;
+      })
         .catch(error => {
           app.log.warn({ command, error_type: error.name }, 'Community command failed');
-          return '暂时无法完成这条指令，请稍后再试。';
+          return message('commandFailed');
         })
-        .then(result => reply(event, result))
+        .then(result => reply(event, result, locale))
         .catch(error => app.log.warn({ error_type: error.name }, 'Community reply failed'))
         .finally(() => processing.delete(sender));
       processing.set(sender, task);

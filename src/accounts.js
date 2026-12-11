@@ -1,5 +1,7 @@
 import { randomBytes, randomInt } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { boundedJSON, failure, fingerprint, plainText, success } from './http.js';
+import { message, supportedLocale } from './i18n.js';
 
 const lifetime = 10 * 60_000;
 const linkPattern = /^[A-Za-z0-9_-]{32}$/u;
@@ -32,6 +34,8 @@ export function createAccounts({ app, db, config, instance, clock }) {
   if (!config) return null;
   let profileToken;
   let tokenRequest;
+  const identities = new Map();
+  const identityRequests = new Map();
 
   async function requestProfileToken() {
     const { clientId, clientSecret } = config.profileLookup;
@@ -48,15 +52,46 @@ export function createAccounts({ app, db, config, instance, clock }) {
     return profileToken.bearer;
   }
 
-  async function currentProfile(binding) {
-    if (!config.profileLookup) return binding.profile;
+  async function profileBearer() {
     if (!profileToken || profileToken.expires <= clock() + 30_000) {
       tokenRequest ??= requestProfileToken().finally(() => { tokenRequest = undefined; });
       await tokenRequest;
     }
-    const bearer = profileToken.bearer;
-    const user = await upstream(config.armorialURL, `/services/users/by-uid/${binding.uid}`, 'GET', bearer);
-    if (!profilePattern.test(user?.uuid)) throw new Error('Invalid Core user UUID');
+    return profileToken.bearer;
+  }
+
+  async function identity(uid) {
+    const cached = identities.get(uid);
+    if (cached?.expires > clock()) return cached.user;
+    if (!identityRequests.has(uid)) {
+      const task = profileBearer().then(bearer => upstream(config.armorialURL, `/services/users/by-uid/${uid}`, 'GET', bearer))
+        .then(user => {
+          if (!profilePattern.test(user?.uuid)) throw new Error('Invalid Core user UUID');
+          identities.set(uid, { user, expires: clock() + 30_000 });
+          return user;
+        }).finally(() => identityRequests.delete(uid));
+      identityRequests.set(uid, task);
+    }
+    return identityRequests.get(uid);
+  }
+
+  async function preferredLocale(binding) {
+    if (!binding || !config.profileLookup) return undefined;
+    const controller = new AbortController();
+    try {
+      const user = await Promise.race([identity(binding.uid), delay(750, undefined, { signal: controller.signal, ref: false })]);
+      return supportedLocale(user?.locale) ? user.locale : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      controller.abort();
+    }
+  }
+
+  async function currentProfile(binding) {
+    if (!config.profileLookup) return binding.profile;
+    const user = await identity(binding.uid);
+    const bearer = await profileBearer();
     const result = await upstream(config.yggdrasilURL, `/admin/default-profile/${user.uuid}`, 'GET', bearer);
     if (result?.profile === null) return null;
     const id = result?.profile?.id;
@@ -135,14 +170,15 @@ export function createAccounts({ app, db, config, instance, clock }) {
   return {
     get: sender => bound.get(instance, sender),
     currentProfile,
+    preferredLocale,
     hasPending: (sender, destination) => Boolean(findPending.get(instance, sender, destination, clock())),
     start: db.transaction((sender, destination) => {
       const existing = bound.get(instance, sender);
-      if (existing) return '当前 QQ 已绑定 Armorial。发送 /vicar 皮肤 可预览默认角色。';
+      if (existing) return message('alreadyBound');
       clearRequest.run(instance, sender);
       const ticket = randomCode(24);
       putRequest.run(fingerprint(ticket), instance, sender, destination, clock() + lifetime);
-      return `打开链接登录 Armorial，生成 8 位绑定口令。请在 10 分钟内回到本群 @Vicar 并发出口令，也可发送网页上的绑定指令：\n${config.panelURL}#${ticket}`;
+      return message('bindingLink', { link: `${config.panelURL}#${ticket}` });
     }),
     confirm: db.transaction((sender, destination, code) => {
       const pending = findPending.get(instance, sender, destination, clock());
@@ -150,19 +186,22 @@ export function createAccounts({ app, db, config, instance, clock }) {
         shortBindingCodePattern.test(code) ? shortProof(pending.id, code) : fingerprint(code), pending.id,
       );
       const existing = bound.get(instance, sender);
-      if (!candidate) return existing ? '口令无效或已过期。当前 QQ 已绑定 Armorial。' : '口令无效或已过期。请发送 /vicar 绑定 重新开始。';
-      if (existing && existing.uid !== candidate.uid) return '请先发送 /vicar 解绑，再绑定其他 Armorial 账号。';
+      if (!candidate) return message(existing ? 'invalidCodeLinked' : 'invalidCode');
+      if (existing && existing.uid !== candidate.uid) return message('unlinkFirst');
       const previousOwner = owner.get(instance, candidate.uid);
-      if (previousOwner && previousOwner.sender !== sender) return '该 Armorial 账号已绑定其他 QQ，请先用原 QQ 解绑。';
+      if (previousOwner && previousOwner.sender !== sender) return message('accountTaken');
       saveBinding.run(instance, sender, candidate.uid, candidate.name, candidate.profile);
       clearRequest.run(instance, sender);
-      return candidate.profile ? 'Armorial 绑定完成。发送 /vicar 皮肤 查看旋转预览。' : 'Armorial 绑定完成。创建 Minecraft 角色后即可预览皮肤。';
+      return message(candidate.profile ? 'bindingComplete' : 'bindingCompleteNoProfile');
     }),
     remove: db.transaction(sender => {
       clearRequest.run(instance, sender);
       db.prepare('DELETE FROM qq_binding WHERE instance=? AND sender=?').run(instance, sender);
-      return '已解除本 QQ 的 Armorial 绑定。';
+      return message('unlinked');
     }),
-    cleanup: now => db.prepare('DELETE FROM qq_binding_request WHERE expires<=?').run(now),
+    cleanup(now) {
+      db.prepare('DELETE FROM qq_binding_request WHERE expires<=?').run(now);
+      for (const [uid, { expires }] of identities) if (expires <= now) identities.delete(uid);
+    },
   };
 }

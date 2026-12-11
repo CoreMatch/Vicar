@@ -2,6 +2,7 @@
   "port": 8361,
   "database": "mc.sqlite",
   "destination": "community",
+  "locale": "zh-CN",
   "commandTokenEnv": "MC_COMMAND_TOKEN",
   "producerTokenEnv": "MC_PRODUCER_TOKEN",
   "bridgeURL": "http://127.0.0.1:8360",

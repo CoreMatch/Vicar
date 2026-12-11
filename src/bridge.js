@@ -6,10 +6,10 @@ import { openDatabase } from './database.js';
 import { createCommunity } from './community.js';
 import { commandText, statusCommands } from './commands.js';
 import { authorized, boundedJSON, commandType, destinationPattern, failure, fingerprint, keyPattern, plainText, serviceHTTP, success } from './http.js';
+import { defaultLocale, translate } from './i18n.js';
 
 const commands = new Map(statusCommands.map(({ command, id }) => [command, id]));
 const day = 86_400_000;
-const unavailable = '暂时无法取得服务状态，请稍后查询。';
 
 function statusData(row) {
   return {
@@ -25,7 +25,7 @@ const schema = `
     CREATE TABLE IF NOT EXISTS work (
       id TEXT PRIMARY KEY, kind TEXT NOT NULL, service TEXT NOT NULL,
       destination TEXT NOT NULL, request_key TEXT NOT NULL, signature TEXT,
-      command TEXT, provider_message_id TEXT, text TEXT, status TEXT NOT NULL,
+      command TEXT, provider_message_id TEXT, text TEXT, status TEXT NOT NULL, locale TEXT,
       failure TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL,
       due INTEGER NOT NULL, expires INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
       UNIQUE(kind, service, request_key)
@@ -37,12 +37,14 @@ const schema = `
 
 export function createBridge({ config, adapter, logger = false, clock = Date.now, tickMs = 200 }) {
   const { db, close } = openDatabase(config.database, schema);
+  if (!db.pragma('table_info(work)').some(column => column.name === 'locale')) db.exec('ALTER TABLE work ADD COLUMN locale TEXT');
   db.prepare(`UPDATE work SET status='unknown', failure='delivery_unknown', updated=?, text=NULL, provider_message_id=NULL WHERE status='sending'`).run(clock());
   db.exec("UPDATE work SET status='queued' WHERE status='handling'");
   const groups = new Map(Object.entries(config.groups));
   const services = new Map(Object.entries(config.services));
   const byExternalGroup = new Map([...groups].map(([alias, group]) => [group.externalId, alias]));
   const processing = new Map();
+  const resolvingLocale = new Map();
   let active;
   let stopping = false;
   let workerHealthy = true;
@@ -52,9 +54,10 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
   const get = db.prepare('SELECT * FROM work WHERE id=?');
   const findSubmission = db.prepare("SELECT * FROM work WHERE kind='active' AND service=? AND request_key=?");
   const insert = db.prepare(`INSERT OR IGNORE INTO work
-    (id,kind,service,destination,request_key,signature,command,provider_message_id,text,status,created,updated,due,expires)
-    VALUES (@id,@kind,@service,@destination,@key,@signature,@command,@providerId,@text,'queued',@now,@now,@now,@expires)`);
+    (id,kind,service,destination,request_key,signature,command,provider_message_id,text,status,locale,created,updated,due,expires)
+    VALUES (@id,@kind,@service,@destination,@key,@signature,@command,@providerId,@text,'queued',@locale,@now,@now,@now,@expires)`);
   const finish = db.prepare('UPDATE work SET status=?,failure=?,updated=?,text=NULL,provider_message_id=NULL WHERE id=?');
+  const setCommandLocale = db.prepare('UPDATE work SET locale=? WHERE id=?');
   const startSend = db.prepare("UPDATE work SET status='sending',attempts=attempts+1,updated=? WHERE id=?");
   const pendingPerService = db.prepare("SELECT count(*) AS total FROM work WHERE service=? AND kind='active' AND status IN ('queued','sending')");
   const pendingCommands = db.prepare("SELECT count(*) AS total FROM work WHERE service=? AND kind='command' AND status IN ('queued','handling','sending')");
@@ -65,7 +68,7 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
     if (previous) return previous.signature === signature ? { row: previous } : { conflict: true };
     if (pendingPerService.get(service).total >= 64) return { capacity: true };
     const id = randomUUID();
-    insert.run({ id, kind: 'active', service, destination, key, signature, command: null, providerId: null, text, now, expires: now + lifetime });
+    insert.run({ id, kind: 'active', service, destination, key, signature, command: null, providerId: null, text, locale: null, now, expires: now + lifetime });
     return { row: get.get(id), created: true };
   });
 
@@ -110,14 +113,22 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
     if (!service || pendingCommands.get(service).total >= 32) return;
     const now = clock();
     const key = fingerprint(JSON.stringify([adapter.name, adapter.instance, event.group, event.id]));
-    insert.run({ id: uuidv5(key, uuidv5.URL), kind: 'command', service, destination, key, signature: null,
-      command, providerId: event.id, text: null, now, expires: now + 30_000 });
+    const id = uuidv5(key, uuidv5.URL);
+    const fallback = groups.get(destination).locale ?? defaultLocale;
+    if (!insert.run({ id, kind: 'command', service, destination, key, signature: null, command,
+      providerId: event.id, text: null, locale: fallback, now, expires: now + 30_000 }).changes) return;
+    const task = community.localeFor(event.sender, fallback)
+      .then(locale => { if (locale !== fallback) setCommandLocale.run(locale, id); })
+      .catch(workerError).finally(() => resolvingLocale.delete(id));
+    resolvingLocale.set(id, task);
   }
 
   async function commandReply(row) {
     const service = services.get(row.service);
+    const locale = row.locale ?? defaultLocale;
+    const unavailable = translate(locale, 'statusUnavailable');
     const event = new CloudEvent({ id: row.id, source: config.source, type: commandType, time: new Date(row.created).toISOString(),
-      datacontenttype: 'application/json', data: { command: row.command, destination: row.destination, locale: 'zh-CN' } });
+      datacontenttype: 'application/json', data: { command: row.command, destination: row.destination, locale } });
     for (let attempt = 0; attempt < 2 && clock() - row.created < 6000; attempt++) {
       let response;
       try {
@@ -195,7 +206,7 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
     for (const name of services.keys()) {
       if (processing.has(name)) continue;
       const row = db.prepare("SELECT * FROM work WHERE kind='command' AND status='queued' AND service=? ORDER BY created LIMIT 1").get(name);
-      if (row) processing.set(name, processCommand(row).catch(workerError).finally(() => processing.delete(name)));
+      if (row && !resolvingLocale.has(row.id)) processing.set(name, processCommand(row).catch(workerError).finally(() => processing.delete(name)));
     }
     if (active) return;
     const row = db.prepare(`SELECT * FROM work AS w WHERE kind='active' AND status='queued' AND due<=?
@@ -210,7 +221,7 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
   app.addHook('onClose', async () => {
     stopping = true;
     clearInterval(timer);
-    await Promise.allSettled([...processing.values(), active, community.close()]);
+    await Promise.allSettled([...processing.values(), ...resolvingLocale.values(), active, community.close()]);
     try { await adapter.stop(); } finally { close(); }
   });
   return app;
