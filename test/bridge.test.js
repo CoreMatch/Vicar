@@ -5,10 +5,11 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import Database from 'better-sqlite3';
+import { QQBot } from '@tencent-connect/qqbot-nodejs';
 import { dispatchEvent } from '@tencent-connect/qqbot-nodejs/protocol';
 import { createBridge } from '../src/bridge.js';
 import { createIntegration } from '../src/integration.js';
-import { normalizeQQ } from '../src/qq.js';
+import { createQQAdapter, normalizeQQ } from '../src/qq.js';
 
 async function eventually(get, timeout = 3000) {
   const expires = Date.now() + timeout;
@@ -51,6 +52,29 @@ function submit(app, key, text, token = 'mc-producer', destination = 'community'
 const pathFor = id => `/v1/messages/${id}`;
 const payloadFor = (app, id, token) => app.inject({ url: pathFor(id), headers: { authorization: `Bearer ${token}` } });
 
+test('QQ panels use a passive Markdown reply with command and link buttons', async t => {
+  const request = t.mock.method(QQBot.prototype, 'apiRequest', async () => ({}));
+  const adapter = createQQAdapter({ appId: 'test-app', appSecret: 'test-secret' });
+  const url = 'https://armorial.example.test/vicar';
+  const result = await adapter.sendPanel('test-group', { markdown: '**Vicar**', rows: [[
+    { id: 'skin', label: '旋转皮肤', command: '皮肤', enter: true },
+    { id: 'shout', label: '游戏喊话', command: '喊话 ', enter: false },
+    { id: 'web', label: '网页面板', url },
+  ]] }, 'test-message');
+  assert.equal(result.status, 'delivered');
+  assert.equal(request.mock.callCount(), 1);
+  const [method, path, body] = request.mock.calls[0].arguments;
+  assert.equal(method, 'POST');
+  assert.equal(path, '/v2/groups/test-group/messages');
+  assert.equal(body.msg_type, 2);
+  assert.equal(body.msg_id, 'test-message');
+  assert.equal(body.msg_seq, 1);
+  assert.deepEqual(body.markdown, { content: '**Vicar**' });
+  assert.deepEqual(body.keyboard.content.rows[0].buttons.map(({ action }) => [action.type, action.data, action.enter]), [
+    [2, '皮肤', true], [2, '喊话 ', false], [0, url, undefined],
+  ]);
+});
+
 test('QQ full-group fixtures route only exact commands with passive replies and durable active sends', async t => {
   const bot = qqStub();
   const mc = createIntegration({ config: { role: 'mc', database: ':memory:', destination: 'community', commandToken: 'mc-command' }, checks: [
@@ -71,12 +95,19 @@ test('QQ full-group fixtures route only exact commands with passive replies and 
   bot.receive('wrong-group', '/mc status', { group_openid: 'unauthorized' });
   bot.receive('self', '/mc status', { author: { member_openid: 'self', bot: true } });
   bot.receive('wrong-at', '<@friend> /ha status', { mentions: [{ member_openid: 'friend', is_you: false }] });
+  bot.receive('bare', 'mc status');
+  bot.receive('wrong-at-only', '<@friend> ha status', { mentions: [{ member_openid: 'friend', is_you: false }] });
+  bot.receive('at-other-first', '<@friend> ha status', { mentions: [{ member_openid: 'friend', is_you: false }] }, 'GROUP_AT_MESSAGE_CREATE');
   bot.receive('mc-1', '/mc status');
-  bot.receive('ha-1', '<@bot> /ha status', { mentions: [{ member_openid: 'bot', is_you: true }] });
+  bot.receive('ha-1', '<@bot> ha status', { mentions: [{ member_openid: 'bot', is_you: true }] });
   bot.receive('ha-1', '/ha status', {}, 'GROUP_AT_MESSAGE_CREATE');
-  await eventually(() => bot.sent.length === 2);
+  bot.receive('mc-at', '<@!bot> mc status', {}, 'GROUP_AT_MESSAGE_CREATE');
+  bot.receive('ha-at', 'ha status', {}, 'GROUP_AT_MESSAGE_CREATE');
+  await eventually(() => bot.sent.length === 4);
   assert.match(bot.sent.find(row => row.replyId === 'mc-1').text, /当前在线 0 人/u);
   assert.match(bot.sent.find(row => row.replyId === 'ha-1').text, /签发未验证.*档案查询正常.*进服查询正常/u);
+  assert.match(bot.sent.find(row => row.replyId === 'mc-at').text, /当前在线 0 人/u);
+  assert.match(bot.sent.find(row => row.replyId === 'ha-at').text, /档案查询正常/u);
 
   const [first, same] = await Promise.all([submit(bridge, 'transition-1', 'Minecraft 入口暂不可连接'), submit(bridge, 'transition-1', ' Minecraft 入口暂不可连接 ')]);
   assert.deepEqual([first.statusCode, same.statusCode].sort(), [200, 202]);
@@ -88,7 +119,7 @@ test('QQ full-group fixtures route only exact commands with passive replies and 
   assert.equal((await submit(bridge, 'transition-2', '<qqbot-at-everyone />')).statusCode, 400);
   assert.equal((await payloadFor(bridge, id, 'ha-producer')).statusCode, 404);
   await eventually(async () => (await payloadFor(bridge, id, 'mc-producer')).json().data.status === 'delivered');
-  assert.equal(bot.sent.length, 3);
+  assert.equal(bot.sent.length, 5);
   assert.deepEqual(bot.sent.at(-1), { group: 'test-group', text: 'Minecraft 入口暂不可连接', replyId: null });
 });
 

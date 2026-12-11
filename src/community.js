@@ -1,22 +1,44 @@
 import { randomBytes } from 'node:crypto';
 import { createAccounts } from './accounts.js';
 import { createChat } from './chat.js';
+import { statusCommands } from './commands.js';
 import { failure, fingerprint } from './http.js';
 import { createSkins } from './skins.js';
 
-const prefix = /^\/(?:vicar|bb)(?:[ \t]+([^ \t]+)(?:[ \t]+(.+))?)?$/u;
-const commands = new Set(['帮助', '绑定', '确认', '解绑', '皮肤', '喊话', '私聊']);
+const commandPattern = /^(?:(?:vicar|bb)(?:[ \t]+|$))?(?:([^ \t]+)(?:[ \t]+(.+))?)?$/u;
+const commands = new Set(['帮助', '菜单', '绑定', '确认', '解绑', '皮肤', '喊话', '私聊']);
 const codePattern = /^[A-Za-z0-9_-]{16}$/u;
 const previewID = /^[A-Za-z0-9_-]{32}$/u;
 
-function instructions(accounts, chat) {
-  const lines = ['Vicar 指令', '/vicar 帮助　打开指令面板'];
-  if (accounts) lines.push('/vicar 绑定　登录 Armorial 并绑定 QQ', '/vicar 解绑　解除当前绑定', '/vicar 皮肤　查看旋转皮肤');
-  if (chat) lines.push('/vicar 喊话 内容　发到 Minecraft', '/vicar 私聊 玩家名　打开网页输入私聊',
-    'Minecraft 内：/vicar qq 内容　发到本群');
-  else lines.push('本群未开启 Minecraft 互喊。');
-  if (accounts) lines.push(accounts.panelURL);
-  return lines.join('\n');
+function panel(accounts, group) {
+  const buttons = statusCommands.filter(({ id }) => Object.hasOwn(group.routes, id))
+    .map(button => ({ ...button, enter: true, usage: '/' + button.command }));
+  if (accounts) buttons.push(
+    { id: 'bind', label: '绑定账号', command: '绑定', enter: true, usage: '/vicar 绑定' },
+    { id: 'confirm', label: '确认绑定', command: '确认 ', enter: false, usage: '/vicar 确认 网页确认码' },
+    { id: 'skin', label: '旋转皮肤', command: '皮肤', enter: true, usage: '/vicar 皮肤' },
+    { id: 'unlink', label: '解除绑定', command: '解绑', enter: false, usage: '/vicar 解绑' },
+  );
+  const chat = accounts && group.chat?.enabled;
+  if (chat) buttons.push(
+    { id: 'shout', label: '游戏喊话', command: '喊话 ', enter: false, usage: '/vicar 喊话 内容' },
+    { id: 'whisper', label: '游戏私聊', command: '私聊 ', enter: false, usage: '/vicar 私聊 玩家名' },
+  );
+  if (accounts) buttons.push({ id: 'armorial', label: '网页面板', url: accounts.panelURL, usage: accounts.panelURL });
+
+  const rows = [];
+  for (let index = 0; index < buttons.length; index += 3) rows.push(buttons.slice(index, index + 3));
+  const title = 'Vicar 操作面板';
+  const hint = '发送 /vicar 帮助，或只 @机器人，即可打开面板。';
+  const params = chat ? '喊话、私聊和绑定确认需补完参数再发送。'
+    : accounts ? '绑定确认需填入网页上的确认码。' : '';
+  const game = chat ? '\n\nMinecraft 内发送 /vicar qq 内容可向本群喊话。' : '';
+  return {
+    kind: 'panel',
+    markdown: `**${title}**\n\n点选下方按钮。${params}${game}`,
+    text: [title, hint, ...buttons.map(button => `${button.label}　${button.usage}`)].join('\n') + game,
+    rows,
+  };
 }
 
 export function createCommunity({ app, db, config, groups, adapter, clock, submit, statusData }) {
@@ -53,7 +75,7 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
 
   async function execute(event, destination, command, args) {
     const group = groups.get(destination);
-    if (command === '帮助') return instructions(accountConfig, group.chat?.enabled);
+    if (command === '帮助' || command === '菜单') return panel(accountConfig, group);
     if (chat && group.chat?.enabled && ['喊话', '私聊'].includes(command)) {
       const bound = accounts.get(event.sender);
       if (!bound) return '请先发送 /vicar 绑定。';
@@ -79,6 +101,11 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
       await adapter.send(event.group, result, event.id);
       return;
     }
+    if (result.kind === 'panel') {
+      const delivered = result.rows.length ? await adapter.sendPanel?.(event.group, result, event.id) : undefined;
+      if (!delivered || delivered.status === 'failed') await adapter.send(event.group, result.text, event.id);
+      return;
+    }
     const id = randomBytes(24).toString('base64url');
     storePreview.run(fingerprint(id), result.gif, clock() + 10 * 60_000);
     capPreviews.run();
@@ -89,8 +116,8 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
   }
 
   return {
-    admit(event, destination) {
-      const match = prefix.exec(event.content.trim());
+    admit(event, destination, text) {
+      const match = commandPattern.exec(text);
       if (!match || !commands.has(match[1] ?? '帮助')) return false;
       if (typeof event.sender !== 'string' || !event.sender || event.sender.length > 128 || event.content.length > 1024) return true;
       const sender = fingerprint(JSON.stringify([adapter.instance, event.sender]));

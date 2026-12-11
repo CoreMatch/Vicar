@@ -4,9 +4,10 @@ import { CloudEvent } from 'cloudevents';
 import { v5 as uuidv5 } from 'uuid';
 import { openDatabase } from './database.js';
 import { createCommunity } from './community.js';
+import { commandText, statusCommands } from './commands.js';
 import { authorized, boundedJSON, commandType, destinationPattern, failure, fingerprint, keyPattern, plainText, serviceHTTP, success } from './http.js';
 
-const commands = new Map([['/mc status', 'mc.status'], ['/ha status', 'ha.status']]);
+const commands = new Map(statusCommands.map(({ command, id }) => [command, id]));
 const day = 86_400_000;
 const unavailable = '暂时无法取得服务状态，请稍后查询。';
 
@@ -102,8 +103,9 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
     if (stopping || !workerHealthy || event.bot || !event.plain || typeof event.id !== 'string' || !event.id || typeof event.content !== 'string') return;
     const destination = byExternalGroup.get(event.group);
     if (!destination || /[\r\n]/u.test(event.content)) return;
-    if (community.admit(event, destination)) return;
-    const command = commands.get(event.content.replace(/^[ \t]+|[ \t]+$/gu, '').replace(/[ \t]+/gu, ' '));
+    const text = commandText(event.content, event.mentioned);
+    if (text === null || community.admit(event, destination, text)) return;
+    const command = commands.get(text.replace(/[ \t]+/gu, ' '));
     const service = command && groups.get(destination).routes[command];
     if (!service || pendingCommands.get(service).total >= 32) return;
     const now = clock();

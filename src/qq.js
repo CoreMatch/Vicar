@@ -5,14 +5,18 @@ const groupEvents = new Set(['GROUP_MESSAGE_CREATE', 'GROUP_AT_MESSAGE_CREATE'])
 
 export function normalizeQQ(message) {
   if (message.kind !== 'group' || !groupEvents.has(message.rawEventType)) return null;
-  const leading = message.content?.match?.(/^[ \t]*<@([^>]+)>[ \t]*/u);
-  const selfMention = leading && message.mentions?.some(mention => mention.is_you === true
-    && [mention.id, mention.member_openid].includes(leading[1]));
+  const leading = message.content?.match?.(/^[ \t]*<@!?([^>]+)>[ \t]*/u);
+  const atEvent = message.rawEventType === 'GROUP_AT_MESSAGE_CREATE';
+  // The dedicated @ event can omit structured mention metadata.
+  const selfMention = leading && (message.mentions?.length
+    ? message.mentions.some(mention => mention.is_you === true && [mention.id, mention.member_openid].includes(leading[1]))
+    : atEvent);
   return {
     group: message.groupOpenid, id: message.messageId, sender: message.senderId, bot: message.senderIsBot === true,
     plain: (message.msgType === undefined || message.msgType === 0) && !message.attachments?.length
-      && !message.msgElements?.length && !message.raw?.ark_data,
+      && !message.msgElements?.length && !message.raw?.ark_data && !message.refMsgIdx,
     content: selfMention ? message.content.slice(leading[0].length) : message.content,
+    mentioned: Boolean(selfMention || (atEvent && !leading)),
   };
 }
 
@@ -35,6 +39,28 @@ export function createQQAdapter({ appId, appSecret }, report = () => {}) {
     ready: () => connected,
     start: () => bot.start(),
     stop: () => bot.stop(),
+    async sendPanel(group, { markdown, rows }, replyId) {
+      const keyboardRows = rows.map(row => ({
+        buttons: row.map(({ id, label, command, enter, url }) => ({
+          id,
+          render_data: { label, visited_label: label, style: enter ? 1 : 0 },
+          action: {
+            ...(url ? { type: 0, data: url } : { type: 2, data: command, enter }),
+            permission: { type: 2 },
+            unsupport_tips: url ?? `请手动 @机器人并输入 ${command.trim()}`,
+          },
+        })),
+      }));
+      try {
+        await bot.api.post(`/v2/groups/${encodeURIComponent(group)}/messages`, {
+          msg_type: 2, markdown: { content: markdown }, keyboard: { content: { rows: keyboardRows } },
+          msg_id: replyId, msg_seq: 1,
+        });
+        return { status: 'delivered' };
+      } catch (error) {
+        return deliveryError(error);
+      }
+    },
     async sendGIF(group, gif, replyId, content) {
       try {
         await bot.sendImage({ scope: 'group', targetId: group, msgId: replyId }, { buffer: gif }, { content });

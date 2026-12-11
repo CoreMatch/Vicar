@@ -38,15 +38,17 @@ async function fixture(t) {
   return { accounts, requests };
 }
 
-function harness(config) {
+function harness(config, panelStatus = 'failed') {
   const sent = new Map();
   const media = new Map();
+  const panels = new Map();
   let accept;
   let now = Date.now();
   const adapter = {
     name: 'qq', instance: 'app', ready: () => true, stop: async () => {},
     onMessage(fn) { accept = fn; },
     async send(group, text, id) { sent.set(id, { group, text }); return { status: 'delivered' }; },
+    async sendPanel(group, panel, id) { panels.set(id, { group, ...panel }); return { status: panelStatus }; },
     async sendGIF(group, gif, id, caption) { media.set(id, { group, gif, caption }); return { status: 'failed' }; },
   };
   const groups = {
@@ -55,8 +57,8 @@ function harness(config) {
   };
   const app = createBridge({ config: { database: ':memory:', groups, services: {}, ...config }, adapter, tickMs: 10, clock: () => now });
   const post = (path, payload, token, headers) => app.inject({ method: 'POST', url: '/v1/' + path, payload, headers: { ...auth(token), ...headers } });
-  function receive(id, content, sender = 'aliceQQ', group = 'group') {
-    accept({ id, sender, content, group, plain: true, bot: false });
+  function receive(id, content, sender = 'aliceQQ', group = 'group', mentioned = false) {
+    accept({ id, sender, content, group, mentioned, plain: true, bot: false });
   }
   async function reply(id) {
     for (let attempt = 0; attempt < 300; attempt++) {
@@ -87,8 +89,40 @@ function harness(config) {
     assert.match(await reply('confirm'), /绑定完成/u);
     assert.equal((await post('bindings/claim', { ticket }, 'alice')).statusCode, 404);
   }
-  return { app, post, receive, reply, bind, sent, media, advance: ms => { now += ms; } };
+  return { app, post, receive, reply, bind, sent, media, panels, advance: ms => { now += ms; } };
 }
+
+test('QQ help shows the group’s available actions and falls back to manual instructions after a rejection', async t => {
+  const accounts = { panelURL: 'https://armorial.example.test/vicar' };
+  const groups = {
+    community: { externalId: 'group', routes: { 'mc.status': 'mc' }, chat: { enabled: true, token: 'relay' } },
+    second: { externalId: 'another-group', routes: { 'ha.status': 'ha' } },
+  };
+  const bridge = harness({ accounts, groups });
+  t.after(() => bridge.app.close());
+  bridge.receive('plain', '菜单');
+  bridge.receive('panel', '', 'aliceQQ', 'group', true);
+  assert.match(await bridge.reply('panel'), /\/mc status[\s\S]*\/vicar 私聊 玩家名/u);
+  const panel = bridge.panels.get('panel');
+  assert.match(panel.markdown, /Vicar 操作面板/u);
+  assert.deepEqual(panel.rows.map(row => row.length), [3, 3, 2]);
+  const buttons = panel.rows.flat();
+  assert.deepEqual(buttons.filter(button => button.enter).map(button => button.command), ['mc status', '绑定', '皮肤']);
+  assert.deepEqual(buttons.filter(button => button.enter === false).map(button => button.command), ['确认 ', '解绑', '喊话 ', '私聊 ']);
+  assert.equal(buttons.at(-1).url, accounts.panelURL);
+  assert.equal(bridge.sent.has('plain'), false);
+
+  bridge.receive('other-menu', '/菜单', 'aliceQQ', 'another-group');
+  assert.match(await bridge.reply('other-menu'), /\/ha status/u);
+  assert.deepEqual(bridge.panels.get('other-menu').rows.flat().map(button => button.id),
+    ['ha.status', 'bind', 'confirm', 'skin', 'unlink', 'armorial']);
+
+  const rich = harness({ groups }, 'delivered');
+  rich.receive('rich', '/vicar 帮助');
+  await rich.app.close();
+  assert.deepEqual(rich.panels.get('rich').rows.flat().map(button => button.id), ['mc.status']);
+  assert.equal(rich.sent.has('rich'), false);
+});
 
 test('verified QQ binding survives restart and previews render a looping GIF with a QQ-safe link', async t => {
   const { accounts, requests } = await fixture(t);
@@ -126,7 +160,7 @@ test('verified QQ binding survives restart and previews render a looping GIF wit
   assert.match(await bridge.reply('after-unlink'), /先发送/u);
 });
 
-test('chat is opt-in, only prefixed QQ commands relay, whispers are scoped to the bound user and one player', async t => {
+test('chat is opt-in, QQ commands require a slash or an @, and whispers are scoped to the bound user and one player', async t => {
   const { accounts } = await fixture(t);
   const off = harness({ accounts });
   try {
@@ -145,8 +179,8 @@ test('chat is opt-in, only prefixed QQ commands relay, whispers are scoped to th
   assert.equal((await bridge.post('chat/second/deliveries', { players: [] }, 'relay')).statusCode, 401);
   assert.equal((await bridge.post('chat/community/deliveries', { players: [] }, 'wrong')).statusCode, 401);
   await poll();
-  bridge.receive('normal', '普通聊天');
-  bridge.receive('shout', '/vicar 喊话 你好');
+  bridge.receive('normal', '喊话 不应转发');
+  bridge.receive('shout', '喊话 你好', 'aliceQQ', 'group', true);
   bridge.receive('shout', '/vicar 喊话 你好');
   await bridge.reply('shout');
   const [shout] = await inbox();
