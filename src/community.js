@@ -10,33 +10,37 @@ const commands = new Set(['帮助', '菜单', '绑定', '确认', '解绑', '皮
 const legacyCodePattern = /^[A-Za-z0-9_-]{16}$/u;
 const previewID = /^[A-Za-z0-9_-]{32}$/u;
 
-function panel(accounts, group) {
+function panel(accountConfig, group, bound, pending) {
   const buttons = statusCommands.filter(({ id }) => Object.hasOwn(group.routes, id))
     .map(button => ({ ...button, enter: true, usage: '/' + button.command }));
-  if (accounts) buttons.push(
-    { id: 'bind', label: '绑定账号', command: '绑定', enter: true, usage: '/vicar 绑定' },
-    { id: 'confirm', label: '提交绑定口令', command: '确认 ', enter: false, usage: '/vicar 确认 8位绑定口令' },
-    { id: 'skin', label: '旋转皮肤', command: '皮肤', enter: true, usage: '/vicar 皮肤' },
-    { id: 'unlink', label: '解除绑定', command: '解绑', enter: false, usage: '/vicar 解绑' },
-  );
-  const chat = accounts && group.chat?.enabled;
-  if (chat) buttons.push(
+  const hints = [];
+  if (pending) {
+    buttons.push({ id: 'confirm', label: '提交口令', command: '确认 ', enter: false, usage: '/vicar 确认 8位绑定口令' });
+    hints.push('打开绑定链接，在网页生成 8 位口令后提交。可发送 /vicar 绑定 重新获取链接。');
+  } else if (bound) {
+    buttons.push({ id: 'unlink', label: '解除绑定', command: '解绑', enter: false, usage: '/vicar 解绑' });
+    hints.push('创建或切换角色后，可发送 /vicar 绑定 同步。');
+  } else if (accountConfig) {
+    buttons.push({ id: 'bind', label: '绑定账号', command: '绑定', enter: true, usage: '/vicar 绑定' });
+  }
+  if (bound?.profile) buttons.push({ id: 'skin', label: '旋转皮肤', command: '皮肤', enter: true, usage: '/vicar 皮肤' });
+  const chat = accountConfig && group.chat?.enabled;
+  if (bound && chat) buttons.push(
     { id: 'shout', label: '游戏喊话', command: '喊话 ', enter: false, usage: '/vicar 喊话 内容' },
     { id: 'whisper', label: '游戏私聊', command: '私聊 ', enter: false, usage: '/vicar 私聊 玩家名' },
   );
-  if (accounts) buttons.push({ id: 'armorial', label: '网页面板', url: accounts.panelURL, usage: accounts.panelURL });
+  if (accountConfig) buttons.push({ id: 'armorial', label: '网页面板', url: accountConfig.panelURL, usage: accountConfig.panelURL });
 
   const rows = [];
   for (let index = 0; index < buttons.length; index += 3) rows.push(buttons.slice(index, index + 3));
   const title = 'Vicar 操作面板';
   const hint = '发送 /vicar，或只 @机器人，即可打开面板。';
-  const params = chat ? '喊话、私聊和绑定确认需补完参数再发送。'
-    : accounts ? '请在网页生成 8 位绑定口令，再回本群提交。' : '';
-  const game = chat ? '\n\nMinecraft 内发送 /vicar qq 内容可向本群喊话。' : '';
+  if (bound && chat) hints.push('喊话和私聊需补完参数再发送。');
+  if (chat) hints.push('Minecraft 内发送 /vicar qq 内容可向本群喊话。');
   return {
     kind: 'panel',
-    markdown: `**${title}**\n\n点选下方按钮。${params}${game}`,
-    text: [title, hint, ...buttons.map(button => `${button.label}　${button.usage}`)].join('\n') + game,
+    markdown: [`**${title}**`, '点选下方按钮。', ...hints].join('\n\n'),
+    text: [title, hint, ...buttons.map(button => `${button.label}　${button.usage}`), ...hints].join('\n'),
     rows,
   };
 }
@@ -75,7 +79,11 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
 
   async function execute(event, destination, command, args) {
     const group = groups.get(destination);
-    if (command === '帮助' || command === '菜单') return panel(accountConfig, group);
+    if (command === '帮助' || command === '菜单') {
+      const bound = accounts?.get(event.sender);
+      const pending = accounts?.hasPending(event.sender, destination);
+      return panel(accountConfig, group, bound, pending);
+    }
     if (chat && group.chat?.enabled && ['喊话', '私聊'].includes(command)) {
       const bound = accounts.get(event.sender);
       if (!bound) return '请先发送 /vicar 绑定。';

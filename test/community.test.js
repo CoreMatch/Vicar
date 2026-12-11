@@ -102,20 +102,20 @@ test('QQ help shows the group’s available actions and falls back to manual ins
   t.after(() => bridge.app.close());
   bridge.receive('plain', '菜单');
   bridge.receive('panel', '', 'aliceQQ', 'group', true);
-  assert.match(await bridge.reply('panel'), /\/mc status[\s\S]*\/vicar 私聊 玩家名/u);
+  assert.match(await bridge.reply('panel'), /MC 状态　\/mc status\n绑定账号　\/vicar 绑定/u);
   const panel = bridge.panels.get('panel');
   assert.match(panel.markdown, /Vicar 操作面板/u);
-  assert.deepEqual(panel.rows.map(row => row.length), [3, 3, 2]);
+  assert.deepEqual(panel.rows.map(row => row.length), [3]);
   const buttons = panel.rows.flat();
-  assert.deepEqual(buttons.filter(button => button.enter).map(button => button.command), ['mc status', '绑定', '皮肤']);
-  assert.deepEqual(buttons.filter(button => button.enter === false).map(button => button.command), ['确认 ', '解绑', '喊话 ', '私聊 ']);
+  assert.deepEqual(buttons.filter(button => button.enter).map(button => button.command), ['mc status', '绑定']);
+  assert.deepEqual(buttons.map(button => button.id), ['mc.status', 'bind', 'armorial']);
   assert.equal(buttons.at(-1).url, accounts.panelURL);
   assert.equal(bridge.sent.has('plain'), false);
 
   bridge.receive('other-menu', '/菜单', 'aliceQQ', 'another-group');
   assert.match(await bridge.reply('other-menu'), /\/ha status/u);
   assert.deepEqual(bridge.panels.get('other-menu').rows.flat().map(button => button.id),
-    ['ha.status', 'bind', 'confirm', 'skin', 'unlink', 'armorial']);
+    ['ha.status', 'bind', 'armorial']);
 
   const rich = harness({ groups }, 'delivered');
   rich.receive('rich', '/vicar 帮助');
@@ -124,10 +124,15 @@ test('QQ help shows the group’s available actions and falls back to manual ins
   assert.equal(rich.sent.has('rich'), false);
 });
 
-test('WebUI binding codes expire and can only be redeemed by the QQ sender in the originating group', async t => {
+test('QQ panels follow the binding lifecycle and WebUI codes are scoped to the sender and group', async t => {
   const { accounts } = await fixture(t);
-  const bridge = harness({ accounts });
+  const bridge = harness({ accounts, enableChat: true });
   t.after(() => bridge.app.close());
+  const openPanel = async (id, sender, group) => {
+    bridge.receive(id, '/vicar', sender, group);
+    const text = await bridge.reply(id);
+    return { text, buttons: bridge.panels.get(id).rows.flat() };
+  };
   const start = async id => {
     bridge.receive(id, '/vicar 绑定');
     const message = await bridge.reply(id);
@@ -145,10 +150,19 @@ test('WebUI binding codes expire and can only be redeemed by the QQ sender in th
   };
 
   const expiredTicket = await start('expired-start');
+  const pendingPanel = await openPanel('pending-panel');
+  assert.deepEqual(pendingPanel.buttons.map(button => button.id), ['confirm', 'armorial']);
+  assert.equal(pendingPanel.buttons[0].command, '确认 ');
+  assert.equal(pendingPanel.buttons[0].enter, false);
+  assert.match(pendingPanel.text, /\/vicar 确认 8位绑定口令/u);
+  for (const [id, sender, group] of [['other-user-panel', 'eveQQ', 'group'], ['other-group-panel', 'aliceQQ', 'another-group']]) {
+    assert.deepEqual((await openPanel(id, sender, group)).buttons.map(button => button.id), ['bind', 'armorial']);
+  }
   const expired = await claim(expiredTicket);
   bridge.advance(600_000);
   bridge.receive('expired', '/vicar 确认 ' + expired.confirmation);
   assert.match(await bridge.reply('expired'), /过期/u);
+  assert.deepEqual((await openPanel('expired-panel')).buttons.map(button => button.id), ['bind', 'armorial']);
 
   const ticket = await start('start');
   const first = await claim(ticket);
@@ -162,13 +176,24 @@ test('WebUI binding codes expire and can only be redeemed by the QQ sender in th
   assert.equal(bridge.sent.has('plain'), false);
   bridge.receive('wrong-group', current.confirmation, 'aliceQQ', 'another-group', true);
   assert.match(await bridge.reply('wrong-group'), /无效/u);
+  bridge.advance(16_000);
   bridge.receive('replaced', '/vicar 确认 ' + first.confirmation);
   assert.match(await bridge.reply('replaced'), /无效/u);
-  bridge.advance(16_000);
   bridge.receive('confirm', current.confirmation, 'aliceQQ', 'group', true);
   assert.match(await bridge.reply('confirm'), /绑定完成/u);
   bridge.receive('replay', '/vicar 确认 ' + current.confirmation);
   assert.match(await bridge.reply('replay'), /无效/u);
+  const boundPanel = await openPanel('bound-panel');
+  assert.deepEqual(boundPanel.buttons.map(button => button.id), ['unlink', 'skin', 'shout', 'whisper', 'armorial']);
+  assert.equal(boundPanel.buttons[0].enter, false);
+  assert.match(boundPanel.text, /\/vicar 解绑/u);
+  bridge.advance(16_000);
+  await start('sync-start');
+  assert.deepEqual((await openPanel('sync-panel')).buttons.map(button => button.id),
+    ['confirm', 'skin', 'shout', 'whisper', 'armorial']);
+  bridge.receive('unlink', '/vicar 解绑');
+  assert.match(await bridge.reply('unlink'), /已解除/u);
+  assert.deepEqual((await openPanel('unlinked-panel')).buttons.map(button => button.id), ['bind', 'armorial']);
 });
 
 test('verified QQ binding survives restart and previews render a looping GIF with a QQ-safe link', async t => {

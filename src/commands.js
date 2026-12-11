@@ -1,5 +1,5 @@
 export const statusCommands = [
-  { id: 'mc.status', command: 'mc status', label: 'Minecraft 状态' },
+  { id: 'mc.status', command: 'mc status', label: 'MC 状态' },
   { id: 'ha.status', command: 'ha status', label: 'HA 状态' },
 ];
 

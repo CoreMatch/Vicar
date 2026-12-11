@@ -99,6 +99,7 @@ export function createAccounts({ app, db, config, instance, clock }) {
 
   return {
     get: sender => bound.get(instance, sender),
+    hasPending: (sender, destination) => Boolean(findPending.get(instance, sender, destination, clock())),
     start: db.transaction((sender, destination) => {
       clearRequest.run(instance, sender);
       const ticket = randomCode(24);
