@@ -8,3 +8,4 @@ node_modules/
 
 /velocity/target/
 /vicar-sdk.tar.gz
+*.sqlite.go.lock
