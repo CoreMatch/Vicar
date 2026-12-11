@@ -90,7 +90,7 @@ test('bare /vicar and QQ bot-only mentions open the same group panel', async t =
   bot.receive('missing-content', undefined, {}, 'GROUP_AT_MESSAGE_CREATE');
   await eventually(() => bot.sent.length === 3);
   assert.deepEqual(bot.sent.map(row => row.replyId), ['slash', 'mention', 'missing-content']);
-  assert.match(bot.sent[0].text, /Vicar 操作面板[\s\S]*\/mc status[\s\S]*\/ha status/u);
+  assert.match(bot.sent[0].text, /Vicar 操作面板\nMC 状态 · 暂时无法取得服务状态[^\n]*\nHA 状态 · 暂时无法取得服务状态/u);
   assert.equal(bot.sent[1].text, bot.sent[0].text);
   assert.equal(bot.sent[2].text, bot.sent[0].text);
 });
@@ -129,6 +129,10 @@ test('QQ full-group fixtures route only exact commands with passive replies and 
   assert.match(bot.sent.find(row => row.replyId === 'mc-at').text, /当前在线 0 人/u);
   assert.match(bot.sent.find(row => row.replyId === 'ha-at').text, /档案查询正常/u);
 
+  bot.receive('menu', '/vicar');
+  const menu = await eventually(() => bot.sent.find(row => row.replyId === 'menu'));
+  assert.match(menu.text, /Minecraft 入口可连接 · 当前在线 0 人[^\n]*\n[^\n]*游戏档案查询正常/u);
+
   const [first, same] = await Promise.all([submit(bridge, 'transition-1', 'Minecraft 入口暂不可连接'), submit(bridge, 'transition-1', ' Minecraft 入口暂不可连接 ')]);
   assert.deepEqual([first.statusCode, same.statusCode].sort(), [200, 202]);
   assert.equal(first.json().data.message_id, same.json().data.message_id);
@@ -139,7 +143,7 @@ test('QQ full-group fixtures route only exact commands with passive replies and 
   assert.equal((await submit(bridge, 'transition-2', '<qqbot-at-everyone />')).statusCode, 400);
   assert.equal((await payloadFor(bridge, id, 'ha-producer')).statusCode, 404);
   await eventually(async () => (await payloadFor(bridge, id, 'mc-producer')).json().data.status === 'delivered');
-  assert.equal(bot.sent.length, 5);
+  assert.equal(bot.sent.length, 6);
   assert.deepEqual(bot.sent.at(-1), { group: 'test-group', text: 'Minecraft 入口暂不可连接', replyId: null });
 });
 

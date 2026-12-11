@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createAccounts, shortBindingCodePattern } from './accounts.js';
 import { createChat } from './chat.js';
-import { statusCommands } from './commands.js';
 import { failure, fingerprint } from './http.js';
 import { defaultLocale, message, translate } from './i18n.js';
 import { createSkins } from './skins.js';
@@ -16,10 +15,9 @@ const aliases = new Map([
 const legacyCodePattern = /^[A-Za-z0-9_-]{16}$/u;
 const previewID = /^[A-Za-z0-9_-]{32}$/u;
 
-function panel(accountConfig, group, bound, pending, locale) {
+function panel(accountConfig, group, bound, pending, locale, statuses) {
   const t = (key, values) => translate(locale, key, values);
-  const buttons = statusCommands.filter(({ id }) => Object.hasOwn(group.routes, id))
-    .map(({ id, command, label }) => ({ id, command, label: t(label), enter: true, usage: '/' + command }));
+  const buttons = [];
   const button = (id, label, chinese, enter, argument) => {
     const command = locale === 'en' ? id : chinese;
     return { id, label: t(label), command: argument ? command + ' ' : command, enter,
@@ -47,15 +45,16 @@ function panel(accountConfig, group, bound, pending, locale) {
   const title = t('panelTitle');
   if (accountConfig && !bound) hints.push(t(chat ? 'boundChatHint' : 'boundSkinHint'));
   if (chat) hints.push(t('chatHint'), t('relayHint'));
+  const statusMarkdown = statuses.map(text => text.replace(/[\\`*_{}\[\]()#+.!|<>~&-]/gu, '\\$&'));
   return {
     kind: 'panel', locale,
-    markdown: [`**${title}**`, t('chooseButton'), ...hints].join('\n\n'),
-    text: [title, t('panelHint'), ...buttons.map(button => `${button.label}　${button.usage}`), ...hints].join('\n'),
+    markdown: [`**${title}**`, ...statusMarkdown, ...(buttons.length ? [t('chooseButton')] : []), ...hints].join('\n\n'),
+    text: [title, ...statuses, ...buttons.map(button => `${button.label}　${button.usage}`), ...hints].join('\n'),
     rows,
   };
 }
 
-export function createCommunity({ app, db, config, groups, adapter, clock, submit, statusData }) {
+export function createCommunity({ app, db, config, groups, adapter, clock, submit, statusData, panelStatuses }) {
   const accountConfig = config.accounts;
   const options = { app, db, clock, instance: adapter.instance };
   const accounts = createAccounts({ ...options, config: accountConfig });
@@ -91,7 +90,8 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
     const group = groups.get(destination);
     if (command === 'help') {
       const pending = accounts?.hasPending(event.sender, destination);
-      return panel(accountConfig, group, bound, pending, locale);
+      const statuses = await panelStatuses(event, destination, locale);
+      return panel(accountConfig, group, bound, pending, locale, statuses);
     }
     if (command === 'shout' || command === 'whisper') {
       if (!chat || !group.chat?.enabled) return message('chatDisabled');

@@ -72,7 +72,7 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
     return { row: get.get(id), created: true };
   });
 
-  const community = createCommunity({ app, db, config, groups, adapter, clock, submit, statusData });
+  const community = createCommunity({ app, db, config, groups, adapter, clock, submit, statusData, panelStatuses });
 
   function producer(request) {
     for (const [name, service] of services) if (authorized(request.headers.authorization, service.producerToken)) return [name, service];
@@ -125,8 +125,8 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
 
   async function commandReply(row) {
     const service = services.get(row.service);
+    if (!service) return null;
     const locale = row.locale ?? defaultLocale;
-    const unavailable = translate(locale, 'statusUnavailable');
     const event = new CloudEvent({ id: row.id, source: config.source, type: commandType, time: new Date(row.created).toISOString(),
       datacontenttype: 'application/json', data: { command: row.command, destination: row.destination, locale } });
     for (let attempt = 0; attempt < 2 && clock() - row.created < 6000; attempt++) {
@@ -139,16 +139,26 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
         });
         if (response.ok) {
           const value = await boundedJSON(response);
-          return value?.success === true ? plainText(value.data?.reply?.text) ?? unavailable : unavailable;
+          return value?.success === true ? plainText(value.data?.reply?.text) : null;
         }
         await response.body?.cancel();
       } catch (error) {
-        if (response?.ok) return unavailable;
+        if (response?.ok) return null;
       }
       if (response && ![408, 429].includes(response.status) && response.status < 500) break;
       if (attempt === 0) await delay(100);
     }
-    return unavailable;
+    return null;
+  }
+
+  function panelStatuses(event, destination, locale) {
+    const { routes } = groups.get(destination);
+    const created = clock();
+    return Promise.all(statusCommands.filter(({ id }) => Object.hasOwn(routes, id)).map(async ({ id: command, label }) => {
+      const key = fingerprint(JSON.stringify([adapter.name, adapter.instance, event.group, event.id, command]));
+      const text = await commandReply({ id: uuidv5(key, uuidv5.URL), service: routes[command], command, destination, locale, created });
+      return text ?? `${translate(locale, label)} · ${translate(locale, 'statusUnavailable')}`;
+    }));
   }
 
   async function deliver(row, text) {
@@ -181,7 +191,7 @@ export function createBridge({ config, adapter, logger = false, clock = Date.now
 
   async function processCommand(row) {
     db.prepare("UPDATE work SET status='handling',updated=? WHERE id=?").run(clock(), row.id);
-    const text = row.text ?? await commandReply(row);
+    const text = row.text ?? await commandReply(row) ?? translate(row.locale ?? defaultLocale, 'statusUnavailable');
     db.prepare("UPDATE work SET text=?, status='queued', updated=? WHERE id=?").run(text, clock(), row.id);
     if (adapter.ready()) await deliver(row, text);
   }

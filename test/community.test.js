@@ -131,27 +131,30 @@ test('QQ help shows the group’s available actions and falls back to manual ins
   bridge.receive('plain', '菜单');
   bridge.receive('panel', '', 'aliceQQ', 'group', true);
   const fallback = await bridge.reply('panel');
-  assert.match(fallback, /MC 状态　\/mc status\n绑定账号　\/vicar 绑定/u);
+  assert.match(fallback, /MC 状态 · 暂时无法取得服务状态[^\n]*\n绑定账号　\/vicar 绑定/u);
   assert.match(fallback, /\/vicar 私聊 玩家名[\s\S]*Minecraft 内发送 \/vicar qq 内容/u);
   const panel = bridge.panels.get('panel');
   assert.match(panel.markdown, /Vicar 操作面板/u);
-  assert.deepEqual(panel.rows.map(row => row.length), [3, 3]);
+  assert.match(panel.markdown, /MC 状态 · 暂时无法取得服务状态/u);
+  assert.deepEqual(panel.rows.map(row => row.length), [3, 2]);
   const buttons = panel.rows.flat();
-  assert.deepEqual(buttons.filter(button => button.enter).map(button => button.command), ['mc status', '绑定', '皮肤']);
+  assert.deepEqual(buttons.filter(button => button.enter).map(button => button.command), ['绑定', '皮肤']);
   assert.deepEqual(buttons.filter(button => button.enter === false).map(button => button.command), ['喊话 ', '私聊 ']);
-  assert.deepEqual(buttons.map(button => button.id), ['mc.status', 'bind', 'skin', 'shout', 'whisper', 'armorial']);
+  assert.deepEqual(buttons.map(button => button.id), ['bind', 'skin', 'shout', 'whisper', 'armorial']);
   assert.equal(buttons.at(-1).url, accounts.panelURL);
   assert.equal(bridge.sent.has('plain'), false);
 
   bridge.receive('other-menu', '/菜单', 'aliceQQ', 'another-group');
-  assert.match(await bridge.reply('other-menu'), /\/ha status/u);
+  const otherMenu = await bridge.reply('other-menu');
+  assert.match(otherMenu, /HA 状态 · 暂时无法取得服务状态/u);
+  assert.doesNotMatch(otherMenu, /MC 状态/u);
   assert.deepEqual(bridge.panels.get('other-menu').rows.flat().map(button => button.id),
-    ['ha.status', 'bind', 'skin', 'armorial']);
+    ['bind', 'skin', 'armorial']);
 
-  const rich = harness({ groups }, 'delivered');
+  const rich = harness({ accounts, groups }, 'delivered');
   rich.receive('rich', '/vicar 帮助');
   await rich.app.close();
-  assert.deepEqual(rich.panels.get('rich').rows.flat().map(button => button.id), ['mc.status']);
+  assert.deepEqual(rich.panels.get('rich').rows.flat().map(button => button.id), ['bind', 'skin', 'shout', 'whisper', 'armorial']);
   assert.equal(rich.sent.has('rich'), false);
 });
 

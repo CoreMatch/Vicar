@@ -3,7 +3,6 @@ export const supportedLocale = locale => locale === 'zh-CN' || locale === 'en';
 
 const messages = {
   panelTitle: ['Vicar 操作面板', 'Vicar command menu'],
-  panelHint: ['发送 /vicar，或只 @机器人，即可打开面板。', 'Send /vicar or mention the bot to open this menu.'],
   chooseButton: ['点选下方按钮。', 'Choose a button below.'],
   manualCommand: ['请手动 @机器人并输入 {command}', 'Mention the bot and type {command}'],
   mcStatus: ['MC 状态', 'MC status'],
