@@ -6,6 +6,28 @@ const { GIFEncoder, quantize, applyPalette } = gifenc;
 const width = 128;
 const height = 144;
 const background = [29, 39, 54, 255];
+const slimPadding = [[50, 16, 4], [54, 20, 12], [42, 48, 4], [46, 52, 12]];
+
+function isSlim(skin, model) {
+  if (skin.height !== skin.width) return false;
+  if (model === 'slim') return true;
+  const scale = skin.width / 64;
+  let black = true;
+  let white = true;
+  // The classic arm uses these texels in its opaque base layer; slim arms leave them unused.
+  for (const [left, top, rows] of slimPadding) {
+    for (let y = top * scale; y < (top + rows) * scale; y++) {
+      for (let x = left * scale; x < (left + 2) * scale; x++) {
+        const i = (y * skin.width + x) * 4;
+        const [r, g, b, alpha] = skin.data.subarray(i, i + 4);
+        if (alpha === 0) return true;
+        black &&= alpha === 255 && r === 0 && g === 0 && b === 0;
+        white &&= alpha === 255 && r === 255 && g === 255 && b === 255;
+      }
+    }
+  }
+  return model === 'auto' && (black || white);
+}
 
 // Coordinates are relative to the model's feet, with the front facing +Z.
 function cuboid(x, y, z, w, h, d, u, v, grow = 0, mirrored = false, overlay = false) {
@@ -57,7 +79,7 @@ function skinFaces(slim, legacy) {
   return faces;
 }
 
-function paintFace(frame, depth, face, skin, project, light) {
+function paintFace(frame, depth, face, skin, scale, project, light) {
   const [a, b, c] = face.points.map(project);
   const ax = b[0] - a[0], ay = b[1] - a[1];
   const bx = c[0] - a[0], by = c[1] - a[1];
@@ -65,7 +87,6 @@ function paintFace(frame, depth, face, skin, project, light) {
   if (Math.abs(det) < 0.0001) return;
   const [textureX, textureY] = face.uv;
   const [textureW, textureH] = face.size;
-  const scale = skin.width / 64;
   const xs = [a[0], b[0], c[0], c[0] + ax];
   const ys = [a[1], b[1], c[1], c[1] + ay];
   for (let y = Math.max(0, Math.floor(Math.min(...ys))); y < Math.min(height, Math.ceil(Math.max(...ys))); y++) {
@@ -90,13 +111,41 @@ function paintFace(frame, depth, face, skin, project, light) {
   }
 }
 
-export function renderSkin(png, slim) {
-  if (png.length < 33 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) throw new Error('Invalid skin PNG');
+function pngSize(png) {
+  if (png.length < 33 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) throw new Error('Invalid texture PNG');
   const w = png.readUInt32BE(16);
   const h = png.readUInt32BE(20);
+  return [w, h];
+}
+
+function capeFaces(png) {
+  if (!png) return [];
+  try {
+    const [w, h] = pngSize(png);
+    const base = [[64, 32], [22, 17], [46, 22]].find(([bw, bh]) => w % bw === 0 && h === bh * w / bw);
+    if (!base || w < base[0] || w > 512) return [];
+    const texture = PNG.sync.read(png);
+    const scale = w / base[0];
+    const angle = Math.PI / 18;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    const rotate = ([x, y, z]) => [-x, y * cos + z * sin, y * sin - z * cos];
+    return cuboid(-5, -16, 0, 10, 16, 1, 0, 0, 0, false, true).map(face => ({
+      ...face, texture, scale, normal: rotate(face.normal),
+      points: face.points.map(point => {
+        const [x, y, z] = rotate(point);
+        return [x, y + 24, z - 2.25];
+      }),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function renderSkin(png, model = 'auto', cape) {
+  const [w, h] = pngSize(png);
   if (w < 64 || w > 512 || w % 64 || (h !== w && h * 2 !== w)) throw new Error('Unsupported skin size');
   const skin = PNG.sync.read(png);
-  const faces = skinFaces(slim, h !== w);
+  const faces = [...skinFaces(isSlim(skin, model), h !== w), ...capeFaces(cape)];
   const gif = GIFEncoder();
   const tilt = 0.14;
   const frames = 32;
@@ -118,14 +167,17 @@ export function renderSkin(png, slim) {
     for (const face of faces) {
       const [nx, ny, nz] = face.normal;
       if (nx * view[0] + ny * view[1] + nz * view[2] <= 1e-5) continue;
-      const light = ny ? 1 : 0.82 + 0.14 * Math.abs(nx * view[0] + nz * view[2]);
-      paintFace(frame, depth, face, skin, project, light);
+      const light = Math.abs(ny) > 0.9 ? 1 : 0.82 + 0.14 * Math.abs(nx * view[0] + nz * view[2]);
+      paintFace(frame, depth, face, face.texture ?? skin, face.scale ?? w / 64, project, light);
     }
     const palette = quantize(frame, 256);
-    gif.writeFrame(applyPalette(frame, palette), width, height, { palette, delay: 80, repeat: 0 });
+    gif.writeFrame(applyPalette(frame, palette), width, height, { palette, delay: 160, repeat: 0 });
   }
   gif.finish();
   return gif.bytes();
 }
 
-if (parentPort) parentPort.postMessage(renderSkin(Buffer.from(workerData.png), workerData.slim));
+if (parentPort) {
+  const { png, model, cape } = workerData;
+  parentPort.postMessage(renderSkin(Buffer.from(png), model, cape && Buffer.from(cape)));
+}

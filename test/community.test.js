@@ -7,15 +7,21 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { PNG } from 'pngjs';
 import { createBridge } from '../src/bridge.js';
+import { renderSkin } from '../src/skin-render.js';
 
 const profile = 'a'.repeat(32);
 const hash = 'b'.repeat(64);
+const capeHash = 'c'.repeat(64);
 const auth = token => ({ authorization: 'Bearer ' + token });
 
 async function fixture(t) {
   const png = new PNG({ width: 64, height: 64 });
   for (let i = 0; i < png.data.length; i += 4) png.data.set([36, 88, 170, 255], i);
+  png.data[(20 * 64 + 54) * 4 + 3] = 0;
   const image = PNG.sync.write(png);
+  const cape = new PNG({ width: 22, height: 17 });
+  for (let i = 0; i < cape.data.length; i += 4) cape.data.set([255, 0, 0, 255], i);
+  const capeImage = PNG.sync.write(cape);
   const requests = [];
   const upstream = createServer((request, response) => {
     requests.push(request.url);
@@ -25,17 +31,21 @@ async function fixture(t) {
     if (request.url === '/user') return user ? json({ success: true, data: user }) : json({ success: false }, 401);
     if (request.url === '/player/profile') return user ? json({ success: true, data: { profile: { id: profile } } }) : json({ success: false }, 401);
     if (request.url.endsWith('/profile/' + profile)) {
-      const value = Buffer.from(JSON.stringify({ textures: { SKIN: { url: 'https://other.invalid/textures/' + hash, metadata: { model: 'slim' } } } })).toString('base64');
+      const value = Buffer.from(JSON.stringify({ textures: {
+        SKIN: { url: 'https://other.invalid/textures/' + hash, metadata: { model: 'default' } },
+        CAPE: { url: 'https://other.invalid/textures/' + capeHash },
+      } })).toString('base64');
       return json({ properties: [{ name: 'textures', value }] });
     }
     if (request.url === '/textures/' + hash) return response.writeHead(200, { 'Content-Type': 'image/png' }).end(image);
+    if (request.url === '/textures/' + capeHash) return response.writeHead(200, { 'Content-Type': 'image/png' }).end(capeImage);
     return json({}, 404);
   });
   await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => upstream.close(resolve)));
   const origin = `http://127.0.0.1:${upstream.address().port}`;
   const accounts = { armorialURL: origin, yggdrasilURL: origin, panelURL: 'https://armorial.example.test/vicar' };
-  return { accounts, requests };
+  return { accounts, requests, image, capeImage };
 }
 
 function harness(config, panelStatus = 'failed') {
@@ -205,7 +215,7 @@ test('QQ panels follow the binding and sync lifecycle and WebUI codes are scoped
 });
 
 test('verified QQ binding survives restart and previews render a looping GIF with a QQ-safe link', async t => {
-  const { accounts, requests } = await fixture(t);
+  const { accounts, requests, image, capeImage } = await fixture(t);
   const root = await mkdtemp(join(tmpdir(), 'vicar-community-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const config = { accounts, database: join(root, 'bridge.sqlite') };
@@ -228,6 +238,16 @@ test('verified QQ binding survives restart and previews render a looping GIF wit
   assert.equal(media.gif.readUInt16LE(6), 128);
   assert.equal(media.gif.readUInt16LE(8), 144);
   assert.ok(requests.includes('/textures/' + hash));
+  assert.ok(requests.includes('/textures/' + capeHash));
+  const frameControl = media.gif.indexOf(Buffer.from([0x21, 0xf9, 4]));
+  assert.ok(frameControl >= 0);
+  assert.equal(media.gif.readUInt16LE(frameControl + 4), 16);
+  assert.deepEqual(media.gif, Buffer.from(renderSkin(image, 'slim', capeImage)));
+  assert.notDeepEqual(media.gif, Buffer.from(renderSkin(image, 'slim')));
+  const wide = PNG.sync.read(image);
+  wide.data[(20 * 64 + 54) * 4 + 3] = 255;
+  const wideImage = PNG.sync.write(wide);
+  assert.notDeepEqual(renderSkin(wideImage), renderSkin(wideImage, 'slim'));
   const preview = await bridge.app.inject({ url: new URL(link).pathname.replace('/vicar', '') });
   assert.equal(preview.headers['content-type'], 'image/gif');
   assert.deepEqual(preview.rawPayload, media.gif);
