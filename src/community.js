@@ -50,7 +50,7 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
   const options = { app, db, clock, instance: adapter.instance };
   const accounts = createAccounts({ ...options, config: accountConfig });
   const chat = createChat({ ...options, groups, accounts, accountConfig, submit, statusData });
-  const skins = accountConfig && createSkins(accountConfig);
+  const skins = accountConfig && createSkins(accountConfig, app.log);
   const processing = new Map();
   db.exec(`
     CREATE TABLE IF NOT EXISTS community_command (
@@ -103,7 +103,13 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
     if (!['皮肤', '同步'].includes(command) || args) return '请发送 /vicar 帮助 查看用法。';
     const bound = accounts.get(event.sender);
     if (!bound) return '请先发送 /vicar 绑定。';
-    const profile = await accounts.currentProfile(bound);
+    let profile;
+    try {
+      profile = await accounts.currentProfile(bound);
+    } catch (error) {
+      app.log.warn({ error_type: error.name }, 'Default Minecraft profile lookup failed');
+      return '暂时无法查询 Armorial 的默认 Minecraft 角色，请稍后重试。';
+    }
     if (!profile) return '当前 Armorial 账号没有默认 Minecraft 角色。请先在 Armorial 创建角色。';
     return skins.preview(profile);
   }
@@ -141,7 +147,7 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
       const args = mentionedCode ?? match?.[2]?.trim() ?? '';
       const task = execute(event, destination, command, args)
         .catch(error => {
-          app.log.warn({ error_type: error.name }, 'Community command failed');
+          app.log.warn({ command, error_type: error.name }, 'Community command failed');
           return '暂时无法完成这条指令，请稍后再试。';
         })
         .then(result => reply(event, result))

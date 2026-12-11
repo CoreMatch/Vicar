@@ -29,11 +29,13 @@ async function fixture(t) {
   const image = PNG.sync.write(png);
   const capeImage = redCape(33, 41);
   const requests = [];
+  const overrides = new Map();
   const upstream = createServer((request, response) => {
     requests.push(request.url);
     const user = new Map([['Bearer alice', { uid: 1, username: 'Alice' }], ['Bearer eve', { uid: 2, username: 'Eve' }]])
       .get(request.headers.authorization);
     const json = (data, status = 200) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
+    if (overrides.has(request.url)) return json(...overrides.get(request.url));
     if (request.url === '/oauth/token' && request.headers.authorization === 'Basic ' + Buffer.from('vicar:secret').toString('base64')) {
       return json({ success: true, data: { access_token: 'service-token', expires_in: 60 } });
     }
@@ -60,7 +62,7 @@ async function fixture(t) {
   t.after(() => new Promise(resolve => upstream.close(resolve)));
   const origin = `http://127.0.0.1:${upstream.address().port}`;
   const accounts = { armorialURL: origin, yggdrasilURL: origin, panelURL: 'https://armorial.example.test/vicar' };
-  return { accounts, requests, image, capeImage, setDefaultProfile: id => { defaultProfile = id; } };
+  return { accounts, requests, image, capeImage, overrides, setDefaultProfile: id => { defaultProfile = id; } };
 }
 
 function harness(config, panelStatus = 'failed') {
@@ -288,6 +290,41 @@ test('verified QQ binding survives restart and previews render a looping GIF wit
   assert.match(await bridge.reply('unlink'), /已解除/u);
   bridge.receive('after-unlink', '/vicar 皮肤');
   assert.match(await bridge.reply('after-unlink'), /先发送/u);
+});
+
+test('QQ skin commands distinguish an unset skin from failures reading or generating a preview', async t => {
+  const { accounts, overrides, requests } = await fixture(t);
+  const bridge = harness({ accounts: { ...accounts, profileLookup: { clientId: 'vicar', clientSecret: 'secret' } } });
+  t.after(() => bridge.app.close());
+  await bridge.bind();
+
+  const sessionPath = '/sessionserver/session/minecraft/profile/' + profile;
+  const skinPath = '/textures/' + hash;
+  const send = async (id, expected, command = '/vicar 皮肤') => {
+    bridge.advance(16_000);
+    bridge.receive(id, command);
+    assert.match(await bridge.reply(id), expected);
+    assert.equal(bridge.media.has(id), false);
+  };
+
+  overrides.set(sessionPath, [{ id: profile, properties: [{ name: 'uploadableTextures', value: 'skin,cape' }] }]);
+  await send('no-skin', /默认 Minecraft 角色还没有设置皮肤。请先在 Armorial 设置皮肤/u);
+  const capeOnly = Buffer.from(JSON.stringify({ textures: { CAPE: { url: 'https://other.invalid/textures/' + capeHash } } })).toString('base64');
+  overrides.set(sessionPath, [{ id: profile, properties: [{ name: 'textures', value: capeOnly }] }]);
+  await send('cape-only', /还没有设置皮肤/u, '/vicar 同步');
+  assert.equal(requests.some(path => path.startsWith('/textures/')), false);
+
+  overrides.set(sessionPath, [{}, 404]);
+  await send('missing-profile', /找不到 Minecraft 角色/u);
+  overrides.set(sessionPath, [{ properties: [{ name: 'textures', value: 'bad' }] }]);
+  await send('invalid-properties', /无法读取 Minecraft 角色的皮肤资料/u);
+  overrides.delete(sessionPath);
+  overrides.set(skinPath, [{}, 404]);
+  await send('missing-texture', /材质文件已找不到/u);
+  overrides.set(skinPath, [{}]);
+  await send('invalid-texture', /无法生成旋转皮肤预览/u);
+  overrides.set('/admin/default-profile/' + coreUUID, [{}, 503]);
+  await send('default-profile-unavailable', /无法查询 Armorial 的默认 Minecraft 角色/u);
 });
 
 test('chat is opt-in, QQ commands require a slash or an @, and whispers are scoped to the bound user and one player', async t => {
