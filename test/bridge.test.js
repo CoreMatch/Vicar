@@ -75,6 +75,26 @@ test('QQ panels use a passive Markdown reply with command and link buttons', asy
   ]);
 });
 
+test('bare /vicar and QQ bot-only mentions open the same group panel', async t => {
+  const bot = qqStub();
+  const bridge = createBridge({ config: settings(':memory:', 'http://127.0.0.1:1', 'http://127.0.0.1:2'), adapter: bot });
+  t.after(() => bridge.close());
+  bot.receive('slash', '/vicar');
+  await eventually(() => bot.sent.length === 1);
+  bot.receive('mention', '<@bot> ', { mentions: [{ member_openid: 'bot', is_you: true }] });
+  bot.receive('mention', undefined, {}, 'GROUP_AT_MESSAGE_CREATE');
+  await eventually(() => bot.sent.length === 2);
+  bot.receive('empty-not-mention', undefined);
+  bot.receive('other-mention', '<@other>', { mentions: [{ member_openid: 'other', is_you: false }] });
+  bot.receive('unknown', '/vicar unknown');
+  bot.receive('missing-content', undefined, {}, 'GROUP_AT_MESSAGE_CREATE');
+  await eventually(() => bot.sent.length === 3);
+  assert.deepEqual(bot.sent.map(row => row.replyId), ['slash', 'mention', 'missing-content']);
+  assert.match(bot.sent[0].text, /Vicar 操作面板[\s\S]*\/mc status[\s\S]*\/ha status/u);
+  assert.equal(bot.sent[1].text, bot.sent[0].text);
+  assert.equal(bot.sent[2].text, bot.sent[0].text);
+});
+
 test('QQ full-group fixtures route only exact commands with passive replies and durable active sends', async t => {
   const bot = qqStub();
   const mc = createIntegration({ config: { role: 'mc', database: ':memory:', destination: 'community', commandToken: 'mc-command' }, checks: [

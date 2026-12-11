@@ -29,7 +29,7 @@ function panel(accounts, group) {
   const rows = [];
   for (let index = 0; index < buttons.length; index += 3) rows.push(buttons.slice(index, index + 3));
   const title = 'Vicar 操作面板';
-  const hint = '发送 /vicar 帮助，或只 @机器人，即可打开面板。';
+  const hint = '发送 /vicar，或只 @机器人，即可打开面板。';
   const params = chat ? '喊话、私聊和绑定确认需补完参数再发送。'
     : accounts ? '绑定确认需填入网页上的确认码。' : '';
   const game = chat ? '\n\nMinecraft 内发送 /vicar qq 内容可向本群喊话。' : '';

@@ -15,7 +15,7 @@ export function normalizeQQ(message) {
     group: message.groupOpenid, id: message.messageId, sender: message.senderId, bot: message.senderIsBot === true,
     plain: (message.msgType === undefined || message.msgType === 0) && !message.attachments?.length
       && !message.msgElements?.length && !message.raw?.ark_data && !message.refMsgIdx,
-    content: selfMention ? message.content.slice(leading[0].length) : message.content,
+    content: selfMention ? message.content.slice(leading[0].length) : (message.content ?? (atEvent ? '' : undefined)),
     mentioned: Boolean(selfMention || (atEvent && !leading)),
   };
 }
