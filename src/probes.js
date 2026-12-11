@@ -3,7 +3,7 @@ import { boundedJSON } from './http.js';
 
 export function minecraftChecks({ host, port }) {
   return [{ id: 'mc.health', interval: 30_000, async probe() {
-    const result = await minecraft.ping({ host, port, closeTimeout: 1500, noPongTimeout: 1500 });
+    const result = await minecraft.ping({ host, port, closeTimeout: 2200, noPongTimeout: 250 });
     const online = result.players?.online;
     return { ok: true, ...(Number.isSafeInteger(online) && online >= 0 ? { online } : {}) };
   } }];
