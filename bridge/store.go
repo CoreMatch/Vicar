@@ -63,7 +63,14 @@ func PlainText(value string) string {
 }
 
 func trim(value string) string {
-	return strings.Trim(strings.TrimSpace(strings.Trim(value, "\uFEFF")), "\uFEFF")
+	return strings.TrimFunc(value, func(r rune) bool {
+		switch r {
+		case '\t', '\n', '\v', '\f', '\r', ' ', '\u00a0', '\u1680', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff':
+			return true
+		default:
+			return 0x2000 <= r && r <= 0x200a
+		}
+	})
 }
 
 func statusData(row work) MessageStatus {

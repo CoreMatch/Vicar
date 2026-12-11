@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -82,7 +84,14 @@ func (l Listener) Serve(ctx context.Context, handler http.Handler) error {
 // OpenSQLite grants exclusive process ownership and opens the existing SQLite database.
 func OpenSQLite(filename, schema string) (*sql.DB, func() error, error) {
 	unlock := func() error { return nil }
+	dsn := filename
 	if filename != ":memory:" {
+		absolute, err := filepath.Abs(filename)
+		if err != nil {
+			return nil, nil, err
+		}
+		filename = absolute
+		dsn = (&url.URL{Scheme: "file", Path: filename}).String()
 		// A stopped Node service removes its proper-lockfile directory.
 		if _, err := os.Stat(filename + ".lock"); !errors.Is(err, os.ErrNotExist) {
 			if err == nil {
@@ -100,17 +109,13 @@ func OpenSQLite(filename, schema string) (*sql.DB, func() error, error) {
 		}
 		unlock = lock.Close
 	}
-	db, err := sql.Open("sqlite3", filename)
+	db, err := sql.Open("sqlite3", dsn+"?_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL&_synchronous=FULL")
 	if err != nil {
 		_ = unlock()
 		return nil, nil, err
 	}
 	db.SetMaxOpenConns(1)
 	closeDB := func() error { return errors.Join(db.Close(), unlock()) }
-	if _, err := db.Exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;"); err != nil {
-		_ = closeDB()
-		return nil, nil, err
-	}
 	if _, err := db.Exec(schema); err != nil {
 		_ = closeDB()
 		return nil, nil, err

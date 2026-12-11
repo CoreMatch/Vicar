@@ -4,10 +4,13 @@ package bridgeapi
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -107,12 +110,29 @@ func ServiceURL(value string, localOnly bool) (string, error) {
 }
 
 func Client(timeout time.Duration) *http.Client {
-	return &http.Client{
+	client := &http.Client{
 		Timeout: timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("unexpected HTTP redirect")
 		},
 	}
+	caPath := os.Getenv("VICAR_EXTRA_CA_CERTS")
+	if caPath == "" {
+		caPath = os.Getenv("NODE_EXTRA_CA_CERTS")
+	}
+	if caPath != "" {
+		certs, err := os.ReadFile(caPath)
+		pool, poolErr := x509.SystemCertPool()
+		switch {
+		case err != nil || poolErr != nil || pool == nil || !pool.AppendCertsFromPEM(certs):
+			slog.Warn("Could not load the configured extra CA certificates")
+		default:
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.TLSClientConfig = &tls.Config{RootCAs: pool}
+			client.Transport = transport
+		}
+	}
+	return client
 }
 
 func Decode(r io.Reader, limit int64, dst any) error {
