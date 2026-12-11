@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: scripts/deploy-production.sh [--check|--apply]'
+  printf '%s\n' 'Usage: scripts/deploy-production.sh [--check|--apply|--apply-vicar]'
   printf '%s\n' 'Set VICAR_DEPLOY_SSH to override root@www.lan.'
   printf '%s\n' 'SSH can prompt for a password at a terminal. In CI, use an SSH key or set SSHPASS for sshpass.'
   printf '%s\n' 'Set ARMORIAL_CORE_DIR to override the sibling Core checkout.'
@@ -12,7 +12,7 @@ usage() {
 mode="${1:---check}"
 case "$mode" in
   --help|-h) usage; exit 0 ;;
-  --check|--apply) [[ $# -le 1 ]] || { usage >&2; exit 2; } ;;
+  --check|--apply|--apply-vicar) [[ $# -le 1 ]] || { usage >&2; exit 2; } ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -42,26 +42,32 @@ fi
 transport+=(-o BatchMode=yes)
 
 "${transport[@]}" -- "$target" '/www/server/panel/pyenv/bin/python - --check' < "$root/scripts/deploy-production.py"
-[[ "$mode" == --apply ]] || exit 0
+[[ "$mode" != --check ]] || exit 0
 
 core="${ARMORIAL_CORE_DIR:-$root/../hrpauth/Armorial-Core}"
 
 # Package only versions already published to the corresponding upstream branches.
 git -C "$root" fetch --quiet origin main
-git -C "$core" fetch --quiet origin main
 git -C "$root" rev-parse FETCH_HEAD > "$work/vicar-revision"
-git -C "$core" rev-parse FETCH_HEAD > "$work/core-revision"
-git ls-remote --exit-code https://github.com/CoreMatch/Armorial-WebUI.git refs/heads/104 |
-  cut -f1 > "$work/webui-revision"
-mkdir "$work/source" "$work/bin" "$work/core-source"
-git -C "$root" archive "$(cat "$work/vicar-revision")" scripts/deploy-production.py scripts/vicar-go@.service |
+mkdir "$work/source" "$work/bin"
+git -C "$root" archive "$(cat "$work/vicar-revision")" scripts/deploy-production.py |
   tar -xf - -C "$work/source"
-git -C "$core" archive "$(cat "$work/core-revision")" | tar -xf - -C "$work/core-source"
-(
-  cd "$work/core-source"
-  go test ./...
-  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$work/Armorial" .
-)
+
+members=(bin source vicar-sdk.tar.gz vicar-revision ha-revision mc-revision bridge-revision)
+if [[ "$mode" == --apply ]]; then
+  git -C "$core" fetch --quiet origin main
+  git -C "$core" rev-parse FETCH_HEAD > "$work/core-revision"
+  git ls-remote --exit-code https://github.com/CoreMatch/Armorial-WebUI.git refs/heads/104 |
+    cut -f1 > "$work/webui-revision"
+  mkdir "$work/core-source"
+  git -C "$core" archive "$(cat "$work/core-revision")" | tar -xf - -C "$work/core-source"
+  (
+    cd "$work/core-source"
+    go test ./...
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$work/Armorial" .
+  )
+  members+=(Armorial core-revision webui-revision)
+fi
 
 for selection in 'Vicar-Armorial ha' 'Vicar-MC mc' 'Vicar-QQ bridge'; do
   read -r repo role <<< "$selection"
@@ -80,12 +86,11 @@ done
 
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
   -czf "$work/vicar-sdk.tar.gz" -C "$work/Vicar-Armorial" manifest.json src
-tar -C "$work" -cf - Armorial bin source vicar-sdk.tar.gz vicar-revision core-revision webui-revision \
-  ha-revision mc-revision bridge-revision |
-  "${transport[@]}" -- "$target" '
+tar -C "$work" -cf - "${members[@]}" |
+  "${transport[@]}" -- "$target" "MODE=$mode" '
     set -eu
     staging=$(mktemp -d)
     trap '\''rm -rf -- "$staging"'\'' EXIT
     tar -xf - -C "$staging"
-    /www/server/panel/pyenv/bin/python "$staging/source/scripts/deploy-production.py" --apply "$staging"
+    /www/server/panel/pyenv/bin/python "$staging/source/scripts/deploy-production.py" "$MODE" "$staging"
   '

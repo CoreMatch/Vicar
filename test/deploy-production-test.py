@@ -39,7 +39,8 @@ class ReleaseTest(unittest.TestCase):
                 guard=lambda action: completed.append("core-ready"),
                 profile_lookup=lambda core: completed.append("profile-lookup"),
                 restart_role=restart,
-                install_unit=lambda path: None,
+                snapshot_legacy=lambda path: None,
+                retire_legacy=lambda path: None,
                 publish_webui=lambda *args: completed.append("webui"),
                 rollback_webui=lambda *args: completed.append("restore-webui"),
             ):

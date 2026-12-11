@@ -2,7 +2,9 @@
 """The server-side production release for the Armorial and Vicar deployment."""
 import argparse
 import base64
+import contextlib
 import fcntl
+import io
 import hashlib
 import json
 import os
@@ -10,12 +12,16 @@ from pathlib import Path
 import re
 import shutil
 import shlex
+import sqlite3
 import signal
 import subprocess
+import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from uuid import uuid4
 
 import yaml
@@ -28,7 +34,8 @@ RUNUSER = Path("/usr/sbin/runuser")
 PANEL = Path("/www/server/panel")
 GUARD = PANEL / "plugin/ha_service_guard"
 NODE_PROJECTS = Path("/www/server/nodejs/vhost")
-GO_UNIT = Path("/etc/systemd/system/vicar-go@.service")
+GO_PIDS = Path("/var/tmp/gopids")
+LEGACY_UNIT = Path("/etc/systemd/system/vicar@.service")
 ROLES = {"ha": 8362, "mc": 8361, "bridge": 8360}
 CORE_URL = "http://127.0.0.1:2778"
 SDK_URL = CORE_URL + "/services/sdk-packages"
@@ -136,63 +143,263 @@ def role_pid(role):
     return pid
 
 
+def panel_api():
+    for directory in (PANEL / "class_v2", PANEL / "class", PANEL):
+        if str(directory) not in sys.path:
+            sys.path.append(str(directory))
+    import public
+    from projectModelV2.goModel import main as GoModel
+    from projectModel.nodejsModel import main as NodeModel
+    return public, GoModel, NodeModel
+
+
+def panel_call(model, action, **params):
+    public, go_model, node_model = panel_api()
+    cls = go_model if model == "Go" else node_model
+    # The panel can include raw application logs in a failed start response.
+    with contextlib.redirect_stdout(io.StringIO()):
+        result = getattr(cls(), action)(public.to_dict_obj(params))
+    status = result.get("status") if isinstance(result, dict) else None
+    successful = status if isinstance(status, bool) else status == 0
+    if not successful:
+        raise DeployError(f"aaPanel {action} failed for {params['project_name']}")
+    return result
+
+
+def panel_row(name):
+    public, _, _ = panel_api()
+    row = public.M("sites").where("name=?", (name,)).find()
+    if not row:
+        return None
+    if not isinstance(row, dict):
+        raise DeployError(f"Could not read aaPanel project {name}")
+    return row
+
+
+def go_name(role):
+    return f"vicar_go_{role}"
+
+
+def panel_exe(role):
+    return VICAR / "panel" / role / f"vicar-{role}"
+
+
+def panel_env(role):
+    return CONFIG / f"{role}.aapanel"
+
+
+def go_config(role):
+    name, exe = go_name(role), panel_exe(role)
+    return {
+        "project_name": name,
+        "project_exe": str(exe),
+        "project_cmd": f"{exe} {CONFIG / (role + '.json')}",
+        "project_ps": f"Vicar Go {role}",
+        "port": ROLES[role],
+        "run_user": "botbridge",
+        "env_file": str(panel_env(role)),
+        "bind_extranet": 0,
+        "release_firewall": 0,
+        "is_power_on": 1,
+    }
+
+
+def go_project(role):
+    row = panel_row(go_name(role))
+    if row is None:
+        return None
+    desired = go_config(role)
+    config = json.loads(row["project_config"])
+    fields = ("project_name", "project_exe", "project_cmd", "port", "run_user", "env_file", "bind_extranet")
+    if (row["project_type"] != "Go" or row["path"] != str(panel_exe(role).parent)
+            or any(config.get(name) != desired[name] for name in fields)
+            or config.get("is_power_on") not in (1, True)):
+        raise DeployError(f"Unexpected aaPanel Go configuration for {role}")
+    return row
+
+
 def go_pid(role):
-    value = run("systemctl", "show", f"vicar-go@{role}.service", "--property=MainPID", "--value", capture=True)
-    return int(value) if value else 0
+    path = GO_PIDS / (go_name(role) + ".pid")
+    try:
+        pid = int(path.read_text().strip())
+        proc = Path("/proc") / str(pid)
+        exe = (proc / "exe").readlink()
+        argv = (proc / "cmdline").read_bytes().split(b"\0")
+    except FileNotFoundError:
+        return None
+    if exe != panel_exe(role) or argv[1:] != [os.fsencode(CONFIG / (role + ".json")), b""]:
+        raise DeployError(f"aaPanel PID file for {role} points to another process")
+    return pid
+
+
+def wait_stopped(reader, role, pid):
+    until = time.monotonic() + 30
+    while reader(role) == pid:
+        if time.monotonic() >= until:
+            raise DeployError(f"{role} did not stop after SIGTERM")
+        time.sleep(0.25)
 
 
 def stop_panel_role(role):
     pid = role_pid(role)
     if pid:
+        # The Node panel stop method sends SIGKILL. Let Node release its SQLite lock.
         os.kill(pid, signal.SIGTERM)
-        until = time.monotonic() + 30
-        while role_pid(role) == pid:
-            if time.monotonic() >= until:
-                raise DeployError(f"{role} did not stop after SIGTERM")
-            time.sleep(0.25)
+        wait_stopped(role_pid, role, pid)
         path = panel_pid_file(role)
         if path.is_file() and path.read_text().strip() == str(pid):
             path.unlink(missing_ok=True)
+
+
+def stop_go_role(role):
+    pid = go_pid(role)
+    if pid:
+        panel_call("Go", "stop_project", project_name=go_name(role))
+        # aaPanel removes its pidfile immediately after sending SIGTERM.
+        until = time.monotonic() + 30
+        while True:
+            try:
+                exe = (Path("/proc") / str(pid) / "exe").readlink()
+            except FileNotFoundError:
+                return
+            if exe != panel_exe(role):
+                return
+            if time.monotonic() >= until:
+                raise DeployError(f"{role} aaPanel process did not exit")
+            time.sleep(0.25)
+
+
+def install_panel_role(role):
+    exe = panel_exe(role)
+    binary = VICAR / "current/bin" / role
+    with tempfile.NamedTemporaryFile(dir=exe.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        shutil.copyfile(binary, temporary)
+        temporary.chmod(0o755)
+        temporary.replace(exe)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    env = panel_env(role)
+    contents = f"umask 077\nset -a\n. {CONFIG / (role + '.env')}\nset +a\n"
+    if env.exists() and env.read_text() != contents:
+        raise DeployError(f"Unexpected aaPanel environment loader for {role}")
+    if not env.exists():
+        with tempfile.NamedTemporaryFile(dir=CONFIG, mode="w", delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(contents)
+                stream.flush()
+                shutil.chown(temporary, "root", "botbridge")
+                temporary.chmod(0o640)
+                temporary.replace(env)
+            finally:
+                temporary.unlink(missing_ok=True)
 
 
 def is_go_release(root):
     return all((root / "bin" / role).is_file() for role in ROLES)
 
 
+def verify_go(role):
+    if not go_project(role) or not go_pid(role):
+        raise DeployError(f"aaPanel did not record the Go process for {role}")
+    if checksum(panel_exe(role)) != checksum(VICAR / "current/bin" / role):
+        raise DeployError(f"aaPanel binary for {role} differs from the current release")
+    ready(f"http://127.0.0.1:{ROLES[role]}/readyz")
+
+
 def restart_role(role):
-    unit = f"vicar-go@{role}.service"
     native = is_go_release(VICAR / "current")
     if native:
         stop_panel_role(role)
-        run("systemctl", "enable", unit, quiet=True, timeout=30)
-        run("systemctl", "restart", unit, quiet=True, timeout=45)
+        stop_go_role(role)
+        install_panel_role(role)
+        if go_project(role):
+            panel_call("Go", "start_project", project_name=go_name(role))
+        else:
+            panel_call("Go", "create_project", **go_config(role))
+        verify_go(role)
     else:
-        if GO_UNIT.is_file():
-            run("systemctl", "disable", "--now", unit, quiet=True, timeout=45)
-        stop_panel_role(role)
-        run("/bin/bash", NODE_PROJECTS / "scripts" / f"vicar_{role}.sh", quiet=True, timeout=15)
-    ready(f"http://127.0.0.1:{ROLES[role]}/readyz")
-    if not (go_pid(role) if native else role_pid(role)):
-        raise DeployError(f"The supervisor did not record the new {role} process")
-    print(f"Vicar {role} ready", flush=True)
+        stop_go_role(role)
+        if go_project(role):
+            panel_call("Go", "remove_project", project_name=go_name(role))
+        if role_pid(role) is None:
+            run("/bin/bash", NODE_PROJECTS / "scripts" / f"vicar_{role}.sh", quiet=True, timeout=15)
+        ready(f"http://127.0.0.1:{ROLES[role]}/readyz")
+        if not role_pid(role):
+            raise DeployError(f"aaPanel did not record the restored Node process for {role}")
+    print(f"Vicar {role} ready under aaPanel", flush=True)
 
 
-def install_unit(path):
-    if GO_UNIT.is_file():
-        if checksum(GO_UNIT) != checksum(path):
-            raise DeployError(f"Existing {GO_UNIT} differs from the release unit")
-    else:
-        with tempfile.NamedTemporaryFile(dir=GO_UNIT.parent, delete=False) as pending:
-            temporary = Path(pending.name)
-            try:
-                pending.write(path.read_bytes())
-                pending.flush()
-                os.fsync(pending.fileno())
-                temporary.chmod(0o644)
-                temporary.replace(GO_UNIT)
-            finally:
-                temporary.unlink(missing_ok=True)
-    run("systemctl", "daemon-reload", quiet=True, timeout=30)
+def vicar_preflight():
+    previous = release_link(VICAR)
+    native = is_go_release(VICAR / previous)
+    for role, port in ROLES.items():
+        if native:
+            verify_go(role)
+        elif (role_pid(role) is None or not (NODE_PROJECTS / "scripts" / f"vicar_{role}.sh").is_file()
+              or go_project(role) is not None or go_pid(role) is not None):
+            raise DeployError(f"The aaPanel Node project for {role} is unavailable or a Go project conflicts")
+        if not (VICAR / "panel" / role).is_dir() or not (CONFIG / f"{role}.env").is_file():
+            raise DeployError(f"Missing working directory or environment file for {role}")
+        role_config = json.loads((CONFIG / f"{role}.json").read_text())
+        if not Path(role_config["database"]).is_absolute() or role_config["port"] != port:
+            raise DeployError(f"Expected an absolute SQLite path and the registered port for {role}")
+        http(f"http://127.0.0.1:{port}/healthz")
+    return previous
+
+
+def snapshot_legacy(recovery):
+    rows = {}
+    for role in ROLES:
+        name = f"vicar_{role}"
+        row = panel_row(name)
+        if not row:
+            continue
+        cfg = json.loads(row["project_config"])
+        if row["project_type"] != "Node" or cfg.get("bind_extranet") or cfg.get("domains"):
+            raise DeployError(f"Unexpected legacy aaPanel project {name}")
+        rows[name] = row
+        for path in (NODE_PROJECTS / "scripts" / f"{name}.sh", VICAR / "launch" / f"{role}.cjs",
+                     Path("/www/wwwlogs/nodejs") / f"{name}.log"):
+            if path.is_file():
+                shutil.copy2(path, recovery / path.name)
+    (recovery / "legacy-panel-projects.json").write_text(json.dumps(rows) + "\n")
+    for role in ROLES:
+        filename = Path(json.loads((CONFIG / f"{role}.json").read_text())["database"])
+        with contextlib.closing(sqlite3.connect(filename.as_uri() + "?mode=ro", uri=True)) as source:
+            with contextlib.closing(sqlite3.connect(recovery / f"{role}.sqlite")) as target:
+                source.backup(target)
+
+
+def retire_legacy(recovery):
+    for role in ROLES:
+        if role_pid(role) is not None:
+            raise DeployError(f"Legacy Node role {role} is still running")
+        verify_go(role)
+    for role in ROLES:
+        name = f"vicar_{role}"
+        row = panel_row(name)
+        if row:
+            if row["project_type"] != "Node":
+                raise DeployError(f"Unexpected legacy aaPanel project {name}")
+            panel_call("Node", "remove_project", project_name=name)
+            if panel_row(name):
+                raise DeployError(f"aaPanel retained the legacy project {name}")
+        launcher = VICAR / "launch" / f"{role}.cjs"
+        if launcher.is_file():
+            launcher.replace(recovery / launcher.name)
+    if LEGACY_UNIT.is_file() and "node src/main.js %i /etc/vicar/%i.json" in LEGACY_UNIT.read_text():
+        for role in ROLES:
+            unit = f"vicar@{role}.service"
+            pid = run("systemctl", "show", unit, "--property=MainPID", "--value", capture=True)
+            if int(pid):
+                raise DeployError(f"Legacy unit {unit} is still running")
+            run("systemctl", "disable", unit, quiet=True, timeout=15)
+        shutil.move(LEGACY_UNIT, recovery / LEGACY_UNIT.name)
+        run("systemctl", "daemon-reload", quiet=True, timeout=30)
 
 
 def load_context():
@@ -207,23 +414,10 @@ def load_context():
 
 def preflight(core, template, state, manage, build):
     core_old = release_link(CORE)
-    vicar_old = release_link(VICAR)
-    native = is_go_release(VICAR / vicar_old)
+    vicar_old = vicar_preflight()
     guard("dry-run")
     if git(template, "branch", "--show-current") != "104" or git(template, "status", "--porcelain"):
         raise DeployError("The production WebUI template must be a clean checkout of branch 104")
-    for role, port in ROLES.items():
-        if native:
-            if not GO_UNIT.is_file() or not go_pid(role):
-                raise DeployError(f"The systemd launcher for {role} is unavailable")
-        elif role_pid(role) is None or not (NODE_PROJECTS / "scripts" / f"vicar_{role}.sh").is_file():
-            raise DeployError(f"Panel launcher for {role} is unavailable")
-        if not (VICAR / "panel" / role).is_dir() or not (CONFIG / f"{role}.env").is_file():
-            raise DeployError(f"Missing working directory or environment file for {role}")
-        role_config = json.loads((CONFIG / f"{role}.json").read_text())
-        if not Path(role_config["database"]).is_absolute():
-            raise DeployError(f"Expected an absolute SQLite path for {role}")
-        http(f"http://127.0.0.1:{port}/healthz")
     http(CORE_URL + "/health")
     http(SDK_URL + "/vicar", headers=manage, statuses=(200, 404))
     http(BUILD_URL + "/status", headers=build)
@@ -324,6 +518,11 @@ def prepare(stage, core_commit, vicar_commit, role_commits):
     if checksum(core_release / "Armorial") != checksum(binary):
         raise DeployError("Existing Core release does not match the supplied binary")
 
+    vicar_target, archive = prepare_vicar(stage, vicar_commit, role_commits)
+    return core_target, vicar_target, archive
+
+
+def prepare_vicar(stage, vicar_commit, role_commits):
     archive = stage / "vicar-sdk.tar.gz"
     for role in ROLES:
         libraries = run("ldd", stage / "bin" / role, capture=True, timeout=10,
@@ -354,7 +553,7 @@ def prepare(stage, core_commit, vicar_commit, role_commits):
     if (vicar_release / "manifest.json").read_text() != manifest or any(
             checksum(vicar_release / "bin" / role) != metadata["binaries"][role] for role in ROLES):
         raise DeployError("Existing Vicar release does not match the supplied binaries")
-    return core_target, vicar_target, archive
+    return vicar_target, archive
 
 
 def upload(archive, manage):
@@ -451,7 +650,8 @@ def deploy(stage, core, template, state, manage, build, core_old, vicar_old):
         profile_changed = profile_lookup(core)
 
         if vicar_target != vicar_old:
-            install_unit(stage / "source/scripts/vicar-go@.service")
+            if not is_go_release(VICAR / vicar_old):
+                snapshot_legacy(recovery)
 
             def restore_vicar():
                 switch(VICAR, vicar_old)
@@ -476,7 +676,53 @@ def deploy(stage, core, template, state, manage, build, core_old, vicar_old):
             except (OSError, ValueError, KeyError, subprocess.SubprocessError, DeployError):
                 print(f"Could not restore {label}. Recovery files: {recovery}", flush=True)
         raise
+    retire_legacy(recovery)
     print(f"Production ready: Core {core_commit[:12]}, Vicar {vicar_commit[:12]}, WebUI {webui_commit[:12]}", flush=True)
+
+
+def sdk_files(raw):
+    if raw.startswith(b"PK\x03\x04"):
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            return {item.filename: hashlib.sha256(archive.read(item)).digest()
+                    for item in archive.infolist() if not item.is_dir()}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as archive:
+        return {item.name: hashlib.sha256(archive.extractfile(item).read()).digest()
+                for item in archive if item.isfile()}
+
+
+def apply_vicar(stage, previous):
+    commits = [(stage / f"{role}-revision").read_text().strip() for role in ("vicar", *ROLES)]
+    if not all(re.fullmatch(r"[a-f0-9]{40}", commit) for commit in commits):
+        raise DeployError("Expected full Git commit IDs in the release bundle")
+    target, archive = prepare_vicar(stage, commits[0], commits[1:])
+    core = yaml.safe_load((CORE / "config.yaml").read_text())
+    manage = {"Authorization": "Bearer " + core["manage"]["token"]}
+    _, installed = api(SDK_URL + "/vicar", headers=manage)
+    if installed["data"]["sha256"] != checksum(archive):
+        _, deployed = http(SDK_URL + "/vicar/download", headers=manage)
+        if sdk_files(deployed) != sdk_files(archive.read_bytes()):
+            raise DeployError("The deployed Vicar WebUI SDK differs. Use the combined --apply release.")
+    backups = VICAR / "deploy-backups"
+    backups.mkdir(mode=0o700, exist_ok=True)
+    recovery = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-"), dir=backups))
+    (recovery / "previous.json").write_text(json.dumps({"vicar": previous}) + "\n")
+    if target != previous:
+        if not is_go_release(VICAR / previous):
+            snapshot_legacy(recovery)
+        try:
+            switch(VICAR, target)
+            for role in ROLES:
+                restart_role(role)
+        except BaseException:
+            switch(VICAR, previous)
+            for role in ROLES:
+                try:
+                    restart_role(role)
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError, DeployError):
+                    print(f"Could not restore {role}. Recovery files: {recovery}", flush=True)
+            raise
+    retire_legacy(recovery)
+    print(f"Vicar ready under aaPanel. Recovery files: {recovery}", flush=True)
 
 
 def main():
@@ -484,12 +730,13 @@ def main():
     operation = parser.add_mutually_exclusive_group(required=True)
     operation.add_argument("--check", action="store_true")
     operation.add_argument("--apply", type=Path)
+    operation.add_argument("--apply-vicar", type=Path)
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("This deployment must run as root on the panel host")
-    context = load_context()
+    os.chdir(PANEL)
     if args.check:
-        preflight(*context)
+        print(f"Vicar aaPanel preflight passed ({Path(vicar_preflight()).name})", flush=True)
         return
 
     def interrupted(signum, _frame):
@@ -499,12 +746,16 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     with open("/run/lock/vicar-production.lock", "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        previous = preflight(*context)
-        deploy(args.apply, *context, *previous)
+        if args.apply_vicar:
+            apply_vicar(args.apply_vicar, vicar_preflight())
+        else:
+            context = load_context()
+            previous = preflight(*context)
+            deploy(args.apply, *context, *previous)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, DeployError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, DeployError, tarfile.TarError, zipfile.BadZipFile) as error:
         raise SystemExit(f"Deployment failed: {error}") from None
