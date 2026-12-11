@@ -2,10 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { CloudEvent } from 'cloudevents';
 import { openDatabase } from './database.js';
 import { authorized, commandType, failure, serviceHTTP, success } from './http.js';
+import { defaultLocale, supportedLocale, translate } from './i18n.js';
 import { haCapabilities } from './probes.js';
 
-const zone = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Singapore', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-const formatState = { available: '正常', degraded: '异常', unavailable: '不可用', unknown: '状态未确认' };
+const zones = new Map([defaultLocale, 'en'].map(locale => [locale, new Intl.DateTimeFormat(locale, {
+  timeZone: 'Asia/Singapore', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})]));
+const formatTime = (locale, time) => zones.get(locale).format(new Date(time));
 
 export function createIntegration({ config, checks, logger = false, clock = Date.now, tickMs = 500 }) {
   const { db, close } = openDatabase(config.database, `CREATE TABLE IF NOT EXISTS samples (
@@ -18,7 +21,9 @@ export function createIntegration({ config, checks, logger = false, clock = Date
   CREATE TABLE IF NOT EXISTS notices (
     id TEXT PRIMARY KEY, text TEXT NOT NULL, created INTEGER NOT NULL
   );`);
-  const labels = config.role === 'mc' ? [['mc', 'Minecraft 入口']] : haCapabilities;
+  const capabilities = config.role === 'mc' ? ['mc'] : haCapabilities;
+  const noticeLocale = config.locale ?? defaultLocale;
+  const notice = (key, values) => translate(noticeLocale, key, values);
   const checkSet = new Map(checks.map(check => [check.id, check]));
   const running = new Map();
   const due = new Map();
@@ -59,28 +64,28 @@ export function createIntegration({ config, checks, logger = false, clock = Date
     record.run(check.id, stable, observed, streak, now, JSON.stringify(result));
   }
 
-  function message(now) {
-    const time = zone.format(new Date(now));
+  function message(now, locale) {
+    const t = (key, values) => translate(locale, key, values);
     if (config.role === 'mc') {
       const state = capability('mc', now);
       const row = fresh('mc.health', now);
-      const lastTime = row ? zone.format(new Date(row.observed)) : time;
-      if (state === 'unavailable') return `Minecraft 入口暂不可连接，连续探测失败 · ${lastTime}`;
-      if (state === 'unknown' || row.sample !== 1) return `Minecraft 入口状态未确认 · ${lastTime}`;
+      const time = formatTime(locale, row?.observed ?? now);
+      if (state === 'unavailable') return t('mcUnavailable', { time });
+      if (state === 'unknown' || row.sample !== 1) return t('mcUnknown', { time });
       const { online } = JSON.parse(row.detail);
-      const count = online === undefined ? '' : ` · 当前在线 ${online} 人`;
-      return `Minecraft 入口可连接${count} · ${lastTime}`;
+      const count = online === undefined ? '' : t('mcOnline', { count: online });
+      return t('mcAvailable', { count, time });
     }
-    const states = labels.map(([id, label]) => `${label}${formatState[capability(id, now)]}`);
+    const states = capabilities.map(id => t(id) + t(capability(id, now)));
     const latestObservation = db.prepare('SELECT max(observed) AS time FROM samples').get().time;
-    const observed = latestObservation === null ? '等待首次探测' : `最近探测 ${zone.format(new Date(latestObservation))}`;
-    return ['Armorial 签发未验证', ...states, observed].join(' · ');
+    const observed = latestObservation === null ? t('firstProbe') : t('lastProbe', { time: formatTime(locale, latestObservation) });
+    return [t('tokenIssuance'), ...states, observed].join(' · ');
   }
 
   const groupChanges = db.transaction(now => {
     const dueChanges = [];
     const grouping = config.role === 'ha' ? 60_000 : 0;
-    for (const [id, label] of labels) {
+    for (const id of capabilities) {
       const state = capability(id, now);
       if (state === 'unknown') continue;
       const prior = saved.get(id);
@@ -96,12 +101,13 @@ export function createIntegration({ config, checks, logger = false, clock = Date
       const pendingAt = prior.pending_at ?? now;
       if (prior.pending_at === null) save.run(id, prior.notified, pendingAt, prior.last_sent);
       if (incident === 'available' || now - prior.last_sent >= 300_000) {
-        dueChanges.push({ id, label, incident, state, pendingAt });
+        dueChanges.push({ id, incident, state, pendingAt });
       }
     }
     if (!dueChanges.some(change => now - change.pendingAt >= grouping)) return;
-    const details = dueChanges.map(change => `${change.label}${change.incident === 'available' ? '已恢复' : formatState[change.state]}`);
-    const text = `${config.role === 'ha' ? 'HA 状态变化：' : ''}${details.join('、')} · ${zone.format(new Date(now))}`;
+    const details = dueChanges.map(({ id, incident, state }) => notice(id === 'mc' ? 'mcEntry' : id)
+      + notice(incident === 'available' ? 'recovered' : state));
+    const text = `${config.role === 'ha' ? notice('haChange') : ''}${details.join(notice('changeDelimiter'))} · ${formatTime(noticeLocale, now)}`;
     db.prepare('INSERT INTO notices VALUES (?,?,?)').run(randomUUID(), text, now);
     for (const change of dueChanges) save.run(change.id, change.incident, null, now);
   });
@@ -165,7 +171,7 @@ export function createIntegration({ config, checks, logger = false, clock = Date
       event.validate();
       const { command, destination, locale } = event.data ?? {};
       if (event.specversion !== '1.0' || event.type !== commandType || !event.time || event.datacontenttype !== 'application/json'
-        || command !== `${config.role}.status` || locale !== 'zh-CN' || Object.keys(event.data).length !== 3 || typeof destination !== 'string') throw new Error();
+        || command !== `${config.role}.status` || !supportedLocale(locale) || Object.keys(event.data).length !== 3 || typeof destination !== 'string') throw new Error();
     } catch {
       return failure(reply, 400, 'invalid_request', 'Invalid command event');
     }
@@ -174,7 +180,7 @@ export function createIntegration({ config, checks, logger = false, clock = Date
     if (config.role === 'mc' && (!sample.get('mc.health') || clock() - sample.get('mc.health').observed > 45_000)) {
       await trigger(checkSet.get('mc.health'));
     }
-    return success(reply, { reply: { text: message(clock()) } });
+    return success(reply, { reply: { text: message(clock(), event.data.locale) } });
   });
 
   const timer = setInterval(() => { try { tick(); } catch (error) { workerError(error); } }, tickMs);

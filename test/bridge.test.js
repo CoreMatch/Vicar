@@ -178,7 +178,7 @@ test('HA still-live business failures and Minecraft reachability both produce qu
   let samples = 0;
   const mc = createIntegration({ config: { bridgeURL, role: 'mc', database: ':memory:', destination: 'community', producerToken: 'mc-producer' },
     checks: [{ id: 'mc.health', interval: 30_000, probe: async () => { samples++; return { ok: mcAvailable }; } }], tickMs: 10, clock });
-  const ha = createIntegration({ config: { bridgeURL, role: 'ha', database: ':memory:', destination: 'community', producerToken: 'ha-producer' },
+  const ha = createIntegration({ config: { bridgeURL, role: 'ha', database: ':memory:', destination: 'community', locale: 'en', producerToken: 'ha-producer' },
     checks: ['armorial.health', 'profile.health', 'profile.smoke', 'join.health', 'join.smoke', 'skins.health', 'skins.smoke', 'compat.health', 'compat.smoke']
       .map(id => ({ id, interval: 30_000, probe: async () => ({ ok: id === 'profile.smoke' ? profileAvailable : true }) })), tickMs: 10, clock });
   t.after(async () => { await Promise.all([mc.close(), ha.close()]); await bridge.close(); });
@@ -201,12 +201,12 @@ test('HA still-live business failures and Minecraft reachability both produce qu
   for (let index = 0; index < 5; index++) await sample();
   await eventually(() => bot.sent.length === 2);
   assert.ok(bot.sent.some(row => /Minecraft 入口不可用/u.test(row.text)));
-  assert.ok(bot.sent.some(row => /HA 状态变化：游戏档案查询异常/u.test(row.text)));
+  assert.ok(bot.sent.some(row => /HA status changed: Game profile lookup is degraded/u.test(row.text)));
   mcAvailable = true;
   profileAvailable = true;
   for (let index = 0; index < 5; index++) await sample();
   await eventually(() => bot.sent.length === 4);
   assert.ok(bot.sent.some(row => /Minecraft 入口已恢复/u.test(row.text)));
-  assert.ok(bot.sent.some(row => /游戏档案查询已恢复/u.test(row.text)));
+  assert.ok(bot.sent.some(row => /Game profile lookup has recovered/u.test(row.text)));
   assert.ok(bot.sent.every(row => row.replyId === null));
 });
