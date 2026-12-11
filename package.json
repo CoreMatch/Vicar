@@ -9,7 +9,9 @@
   },
   "scripts": {
     "start": "node src/main.js",
-    "test": "node --test"
+    "test": "node --test",
+    "sdk:pack": "tar -czf vicar-sdk.tar.gz -C sdk manifest.json src",
+    "sdk:upload": "npm run sdk:pack && node scripts/upload-sdk.js"
   },
   "dependencies": {
     "@tencent-connect/qqbot-nodejs": "1.1.0",

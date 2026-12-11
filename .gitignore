@@ -7,3 +7,4 @@ node_modules/
 *.sqlite.lock/
 
 /velocity/target/
+/vicar-sdk.tar.gz

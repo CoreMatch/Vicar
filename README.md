@@ -18,4 +18,8 @@ npm start -- ha config/ha.example.json
 
 Set the environment variables named in each role's configuration before starting it. Use four independent bearer credentials, one per role and direction. The bridge also needs the QQ app credentials and the allowlisted group's OpenID. Enable full group message reception and proactive messages in the QQ test group, then check `/readyz` on the bridge. In that group, `/mc status` and `/ha status` each return a single reply.
 
+## Armorial WebUI SDK
+
+Run `npm run sdk:pack` to create `vicar-sdk.tar.gz`. To build and upload the package, provide an Armorial service token with `ops.sdk.write` in `ARMORIAL_SDK_TOKEN` and run `npm run sdk:upload -- <Armorial Core base URL>`. See the [deployment guide](https://wiki.mcnb.dev/deploy/vicar) for the required routing and rollout order.
+
 Licensed under [AGPL-3.0](LICENSE).
