@@ -24,6 +24,7 @@ CORE = Path("/www/wwwroot/ha")
 SDKHANDLER = Path("/www/wwwroot/sdkh")
 CONFIG = Path("/etc/vicar")
 NODE = Path("/www/server/nodejs/v24.18.0/bin")
+RUNUSER = Path("/usr/sbin/runuser")
 PANEL = Path("/www/server/panel")
 GUARD = PANEL / "plugin/ha_service_guard"
 NODE_PROJECTS = Path("/www/server/nodejs/vhost")
@@ -71,7 +72,7 @@ def run(*args, cwd=None, capture=False, quiet=False, timeout=900, env=None):
 
 
 def git(template, *args):
-    return run("runuser", "-u", "www", "--", "git", "-C", template, *args, capture=True)
+    return run(RUNUSER, "-u", "www", "--", "git", "-C", template, *args, capture=True)
 
 
 def checksum(path):
@@ -272,7 +273,7 @@ def prepare(stage, core_commit, vicar_commit):
             shutil.copytree(stage / "source", source)
             os.chmod(temp, 0o755)
             run("chown", "-R", "botbridge:botbridge", source)
-            npm = ("runuser", "-u", "botbridge", "--", NODE / "npm")
+            npm = (RUNUSER, "-u", "botbridge", "--", NODE / "npm")
             env = dict(os.environ, PATH=str(NODE) + ":/usr/bin:/bin", npm_config_cache=temp + "/npm-cache")
             os.mkdir(temp + "/npm-cache")
             shutil.chown(temp + "/npm-cache", "botbridge", "botbridge")
