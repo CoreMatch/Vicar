@@ -30,7 +30,7 @@ export async function armorialUser(armorialURL, bearer) {
   return Number.isSafeInteger(user?.uid) && user.uid > 0 ? user : null;
 }
 
-export function createAccounts({ app, db, config, instance, clock }) {
+export function createAccounts({ app, db, config, instance, clock, onUnlink }) {
   if (!config) return null;
   let profileToken;
   let tokenRequest;
@@ -117,6 +117,7 @@ export function createAccounts({ app, db, config, instance, clock }) {
   const bound = db.prepare('SELECT uid,name,profile FROM qq_binding WHERE instance=? AND sender=?');
   const owner = db.prepare('SELECT sender FROM qq_binding WHERE instance=? AND uid=?');
   const clearRequest = db.prepare('DELETE FROM qq_binding_request WHERE instance=? AND sender=?');
+  const deleteBinding = db.prepare('DELETE FROM qq_binding WHERE instance=? AND sender=?');
   const putRequest = db.prepare('INSERT INTO qq_binding_request VALUES (?,?,?,?,?)');
   const findRequest = db.prepare('SELECT * FROM qq_binding_request WHERE id=? AND instance=? AND expires>?');
   const findPending = db.prepare('SELECT id FROM qq_binding_request WHERE instance=? AND sender=? AND destination=? AND expires>?');
@@ -139,6 +140,20 @@ export function createAccounts({ app, db, config, instance, clock }) {
     } while (findProof.get(proof));
     putCandidate.run(id, proof, candidate.uid, candidate.name, candidate.profile);
     return { confirmation: code, username: candidate.name, ...(shortCode && { expires_at: new Date(pending.expires).toISOString() }) };
+  });
+
+  const remove = db.transaction(sender => {
+    clearRequest.run(instance, sender);
+    onUnlink(sender);
+    return deleteBinding.run(instance, sender).changes > 0;
+  });
+
+  app.delete('/v1/bindings/me', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const user = await armorialUser(config.armorialURL, request.headers.authorization);
+    if (!user) return failure(reply, 401, 'invalid_credentials', 'Sign in to Armorial');
+    const binding = owner.get(instance, user.uid);
+    return success(reply, { unlinked: binding ? remove(binding.sender) : false });
   });
 
   app.post('/v1/bindings/claim', async (request, reply) => {
@@ -194,11 +209,7 @@ export function createAccounts({ app, db, config, instance, clock }) {
       clearRequest.run(instance, sender);
       return message(candidate.profile ? 'bindingComplete' : 'bindingCompleteNoProfile');
     }),
-    remove: db.transaction(sender => {
-      clearRequest.run(instance, sender);
-      db.prepare('DELETE FROM qq_binding WHERE instance=? AND sender=?').run(instance, sender);
-      return message('unlinked');
-    }),
+    remove,
     cleanup(now) {
       db.prepare('DELETE FROM qq_binding_request WHERE expires<=?').run(now);
       for (const [uid, { expires }] of identities) if (expires <= now) identities.delete(uid);

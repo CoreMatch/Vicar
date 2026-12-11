@@ -219,10 +219,8 @@ test('QQ previews use the current default profile without requesting a new bindi
   bridge.receive('replay', '/vicar 确认 ' + current.confirmation);
   assert.match(await bridge.reply('replay'), /无效/u);
   const boundPanel = await openPanel('bound-panel');
-  assert.deepEqual(boundPanel.buttons.map(button => button.id), ['unlink', 'skin', 'shout', 'whisper', 'armorial']);
-  const [unlink] = accountActions(boundPanel);
-  assert.equal(unlink.enter, false);
-  assert.match(boundPanel.text, /\/vicar 解绑/u);
+  assert.deepEqual(boundPanel.buttons.map(button => button.id), ['skin', 'shout', 'whisper', 'armorial']);
+  assert.doesNotMatch(boundPanel.text, /解绑|解除绑定/u);
   assert.ok(requests.includes('/oauth/token'));
   assert.ok(!requests.includes('/admin/default-profile/' + coreUUID));
   bridge.advance(16_000);
@@ -242,8 +240,11 @@ test('QQ previews use the current default profile without requesting a new bindi
   bridge.receive('bind-again', '/vicar 绑定');
   assert.match(await bridge.reply('bind-again'), /当前 QQ 已绑定/u);
   bridge.advance(16_000);
-  bridge.receive('unlink', '/vicar 解绑');
-  assert.match(await bridge.reply('unlink'), /已解除/u);
+  const unlink = token => bridge.app.inject({ method: 'DELETE', url: '/v1/bindings/me', headers: auth(token) });
+  assert.equal((await unlink('invalid')).statusCode, 401);
+  assert.deepEqual((await unlink('eve')).json().data, { unlinked: false });
+  assert.deepEqual((await unlink('alice')).json().data, { unlinked: true });
+  assert.deepEqual((await unlink('alice')).json().data, { unlinked: false });
   assert.deepEqual(accountActions(await openPanel('unlinked-panel')).map(button => button.id), ['bind']);
 });
 

@@ -28,9 +28,7 @@ function panel(accountConfig, group, bound, pending, locale, statuses) {
   if (pending && !bound) {
     buttons.push(button('confirm', 'confirmLabel', '确认', false, 'codeArgument'));
     hints.push(t('pendingHint'));
-  } else if (bound) {
-    buttons.push(button('unlink', 'unlinkLabel', '解绑', false));
-  } else if (accountConfig) {
+  } else if (accountConfig && !bound) {
     buttons.push(button('bind', 'bindLabel', '绑定', true));
   }
   if (accountConfig) buttons.push(button('skin', 'skinLabel', '皮肤', true));
@@ -57,7 +55,7 @@ function panel(accountConfig, group, bound, pending, locale, statuses) {
 export function createCommunity({ app, db, config, groups, adapter, clock, submit, statusData, panelStatuses }) {
   const accountConfig = config.accounts;
   const options = { app, db, clock, instance: adapter.instance };
-  const accounts = createAccounts({ ...options, config: accountConfig });
+  const accounts = createAccounts({ ...options, config: accountConfig, onUnlink: sender => chat?.cancelWhisper(sender) });
   const chat = createChat({ ...options, groups, accounts, accountConfig, submit, statusData });
   const skins = accountConfig && createSkins(accountConfig, app.log);
   const processing = new Map();
@@ -105,8 +103,8 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
       return message('confirmUsage');
     }
     if (command === 'unlink' && !args) {
-      chat?.cancelWhisper(event.sender);
-      return accounts.remove(event.sender);
+      accounts.remove(event.sender);
+      return message('unlinked');
     }
     if (command !== 'skin' || args) return message('helpUsage');
     if (!bound) return message('bindFirst');
