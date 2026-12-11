@@ -77,7 +77,7 @@ export function createSkins(config) {
       const hint = skin.metadata?.model;
       const model = hint === 'slim' || hint === 'default' ? hint : 'auto';
       const capeHash = textureHash(textures.CAPE);
-      const key = `vicar:skin:v2:${hash}:${model}:${capeHash ?? 'none'}`;
+      const key = `vicar:skin:v3:${hash}:${model}:${capeHash ?? 'none'}`;
       if (!inFlight.has(key)) inFlight.set(key, generate(key, hash, model, capeHash).finally(() => inFlight.delete(key)));
       return { gif: await inFlight.get(key) };
     },

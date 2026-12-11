@@ -14,14 +14,18 @@ const hash = 'b'.repeat(64);
 const capeHash = 'c'.repeat(64);
 const auth = token => ({ authorization: 'Bearer ' + token });
 
+function redCape(width, height) {
+  const cape = new PNG({ width, height });
+  for (let i = 0; i < cape.data.length; i += 4) cape.data.set([255, 0, 0, 255], i);
+  return PNG.sync.write(cape);
+}
+
 async function fixture(t) {
   const png = new PNG({ width: 64, height: 64 });
   for (let i = 0; i < png.data.length; i += 4) png.data.set([36, 88, 170, 255], i);
   png.data[(20 * 64 + 54) * 4 + 3] = 0;
   const image = PNG.sync.write(png);
-  const cape = new PNG({ width: 22, height: 17 });
-  for (let i = 0; i < cape.data.length; i += 4) cape.data.set([255, 0, 0, 255], i);
-  const capeImage = PNG.sync.write(cape);
+  const capeImage = redCape(33, 41);
   const requests = [];
   const upstream = createServer((request, response) => {
     requests.push(request.url);
@@ -243,7 +247,11 @@ test('verified QQ binding survives restart and previews render a looping GIF wit
   assert.ok(frameControl >= 0);
   assert.equal(media.gif.readUInt16LE(frameControl + 4), 16);
   assert.deepEqual(media.gif, Buffer.from(renderSkin(image, 'slim', capeImage)));
-  assert.notDeepEqual(media.gif, Buffer.from(renderSkin(image, 'slim')));
+  const withoutCape = renderSkin(image, 'slim');
+  assert.notDeepEqual(media.gif, Buffer.from(withoutCape));
+  const legacyCape = renderSkin(image, 'slim', redCape(22, 17));
+  assert.notDeepEqual(legacyCape, withoutCape);
+  assert.deepEqual(renderSkin(image, 'slim', redCape(100, 50)), legacyCape);
   const wide = PNG.sync.read(image);
   wide.data[(20 * 64 + 54) * 4 + 3] = 255;
   const wideImage = PNG.sync.write(wide);

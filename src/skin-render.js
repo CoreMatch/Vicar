@@ -98,9 +98,9 @@ function paintFace(frame, depth, face, skin, scale, project, light) {
       const z = a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]);
       const pixel = y * width + x;
       if (z <= depth[pixel]) continue;
-      const tx = Math.floor(u * textureW * scale);
-      const sx = textureX * scale + (face.mirrored ? textureW * scale - 1 - tx : tx);
-      const sy = textureY * scale + Math.floor(v * textureH * scale);
+      const sx = face.mirrored ? Math.ceil((textureX + (1 - u) * textureW) * scale) - 1
+        : Math.floor((textureX + u * textureW) * scale);
+      const sy = Math.floor((textureY + v * textureH) * scale);
       const src = (sy * skin.width + sx) * 4;
       const alpha = face.overlay ? skin.data[src + 3] / 255 : 1;
       if (!alpha) continue;
@@ -122,14 +122,17 @@ function capeFaces(png) {
   if (!png) return [];
   try {
     const [w, h] = pngSize(png);
-    const base = [[64, 32], [22, 17], [46, 22]].find(([bw, bh]) => w % bw === 0 && h === bh * w / bw);
-    if (!base || w < base[0] || w > 512) return [];
+    if (!w || !h || w > 2048 || h > 2048) return [];
+    const layout = [[64, 32], [22, 17], [46, 22]].find(([bw, bh]) => w * bh === h * bw);
     const texture = PNG.sync.read(png);
-    const scale = w / base[0];
+    const scale = layout ? w / layout[0] : 1;
     const angle = Math.PI / 18;
     const cos = Math.cos(angle), sin = Math.sin(angle);
     const rotate = ([x, y, z]) => [-x, y * cos + z * sin, y * sin - z * cos];
-    return cuboid(-5, -16, 0, 10, 16, 1, 0, 0, 0, false, true).map(face => ({
+    const faces = cuboid(-5, -16, 0, 10, 16, 1, 0, 0, 0, false, true);
+    // When no atlas layout matches, use the whole image as the design on both sides.
+    const textured = layout ? faces : faces.slice(0, 2).map(face => ({ ...face, uv: [0, 0], size: [w, h] }));
+    return textured.map(face => ({
       ...face, texture, scale, normal: rotate(face.normal),
       points: face.points.map(point => {
         const [x, y, z] = rotate(point);
