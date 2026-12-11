@@ -21,6 +21,7 @@ function redCape(width, height) {
 }
 
 async function fixture(t) {
+  let defaultProfile = profile;
   const png = new PNG({ width: 64, height: 64 });
   for (let i = 0; i < png.data.length; i += 4) png.data.set([36, 88, 170, 255], i);
   png.data[(20 * 64 + 54) * 4 + 3] = 0;
@@ -33,8 +34,8 @@ async function fixture(t) {
       .get(request.headers.authorization);
     const json = (data, status = 200) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
     if (request.url === '/user') return user ? json({ success: true, data: user }) : json({ success: false }, 401);
-    if (request.url === '/player/profile') return user ? json({ success: true, data: { profile: { id: profile } } }) : json({ success: false }, 401);
-    if (request.url.endsWith('/profile/' + profile)) {
+    if (request.url === '/player/profile') return user ? json({ success: true, data: { profile: { id: defaultProfile } } }) : json({ success: false }, 401);
+    if (request.url.endsWith('/profile/' + defaultProfile)) {
       const value = Buffer.from(JSON.stringify({ textures: {
         SKIN: { url: 'https://other.invalid/textures/' + hash, metadata: { model: 'default' } },
         CAPE: { url: 'https://other.invalid/textures/' + capeHash },
@@ -49,7 +50,7 @@ async function fixture(t) {
   t.after(() => new Promise(resolve => upstream.close(resolve)));
   const origin = `http://127.0.0.1:${upstream.address().port}`;
   const accounts = { armorialURL: origin, yggdrasilURL: origin, panelURL: 'https://armorial.example.test/vicar' };
-  return { accounts, requests, image, capeImage };
+  return { accounts, requests, image, capeImage, setDefaultProfile: id => { defaultProfile = id; } };
 }
 
 function harness(config, panelStatus = 'failed') {
@@ -142,7 +143,7 @@ test('QQ help shows the group’s available actions and falls back to manual ins
 });
 
 test('QQ panels follow the binding and sync lifecycle and WebUI codes are scoped to the sender and group', async t => {
-  const { accounts } = await fixture(t);
+  const { accounts, requests, setDefaultProfile } = await fixture(t);
   const bridge = harness({ accounts, enableChat: true });
   t.after(() => bridge.app.close());
   const openPanel = async (id, sender, group) => {
@@ -206,13 +207,23 @@ test('QQ panels follow the binding and sync lifecycle and WebUI codes are scoped
   const [sync, unlink] = accountActions(boundPanel);
   assert.equal(sync.enter, true);
   assert.equal(unlink.enter, false);
-  assert.match(boundPanel.text, /同步角色　\/vicar 绑定/u);
+  assert.match(boundPanel.text, /同步角色　\/vicar 同步/u);
   assert.match(boundPanel.text, /\/vicar 解绑/u);
   bridge.advance(16_000);
+  const updatedProfile = 'd'.repeat(32);
+  setDefaultProfile(updatedProfile);
   bridge.receive('sync-start', sync.command, 'aliceQQ', 'group', true);
-  assert.match(await bridge.reply('sync-start'), /生成 8 位绑定口令/u);
+  const syncLink = await bridge.reply('sync-start');
+  assert.match(syncLink, /登录原 Armorial 账号/u);
   assert.deepEqual((await openPanel('sync-panel')).buttons.map(button => button.id),
     ['confirm', 'skin', 'shout', 'whisper', 'armorial']);
+  const syncCode = await claim(new URL(syncLink.split('\n').at(-1)).hash.slice(1));
+  bridge.receive('sync-confirm', '/vicar 确认 ' + syncCode.confirmation);
+  assert.match(await bridge.reply('sync-confirm'), /默认 Minecraft 角色已同步/u);
+  bridge.receive('sync-preview', '/vicar 皮肤');
+  await bridge.reply('sync-preview');
+  assert.ok(requests.includes('/sessionserver/session/minecraft/profile/' + updatedProfile));
+  bridge.advance(16_000);
   bridge.receive('unlink', '/vicar 解绑');
   assert.match(await bridge.reply('unlink'), /已解除/u);
   assert.deepEqual(accountActions(await openPanel('unlinked-panel')).map(button => button.id), ['bind']);

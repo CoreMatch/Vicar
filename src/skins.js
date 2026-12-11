@@ -60,7 +60,7 @@ export function createSkins(config) {
       const response = await request('/sessionserver/session/minecraft/profile/' + profile);
       if (response.status === 404) {
         await response.body?.cancel();
-        return '找不到绑定的 Minecraft 角色。请发送 /vicar 绑定 同步角色。';
+        return '找不到关联的 Minecraft 角色。请发送 /vicar 同步。';
       }
       if (!response.ok) {
         await response.body?.cancel();
