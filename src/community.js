@@ -15,15 +15,11 @@ function panel(accountConfig, group, bound, pending) {
     .map(button => ({ ...button, enter: true, usage: '/' + button.command }));
   const chat = accountConfig && group.chat?.enabled;
   const hints = [];
-  if (pending) {
+  if (pending && !bound) {
     buttons.push({ id: 'confirm', label: '提交口令', command: '确认 ', enter: false, usage: '/vicar 确认 8位绑定口令' });
-    hints.push(`打开刚收到的链接，在网页生成 8 位口令后提交。可发送 /vicar ${bound ? '同步' : '绑定'} 重新获取链接。`);
+    hints.push('打开刚收到的链接，在网页生成 8 位口令后提交。可发送 /vicar 绑定 重新获取链接。');
   } else if (bound) {
-    buttons.push(
-      { id: 'sync', label: '同步角色', command: '同步', enter: true, usage: '/vicar 同步' },
-      { id: 'unlink', label: '解除绑定', command: '解绑', enter: false, usage: '/vicar 解绑' },
-    );
-    hints.push('在 Armorial 创建或切换默认角色后，可同步皮肤预览使用的角色。');
+    buttons.push({ id: 'unlink', label: '解除绑定', command: '解绑', enter: false, usage: '/vicar 解绑' });
   } else if (accountConfig) {
     buttons.push({ id: 'bind', label: '绑定账号', command: '绑定', enter: true, usage: '/vicar 绑定' });
   }
@@ -96,7 +92,6 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
     if (['喊话', '私聊'].includes(command)) return '本群未开启 Minecraft 互喊。';
     if (!accounts) return '本群尚未配置 Armorial 绑定。';
     if (command === '绑定' && !args) return accounts.start(event.sender, destination);
-    if (command === '同步' && !args) return accounts.start(event.sender, destination, true);
     if (command === '确认') {
       if (shortBindingCodePattern.test(args) || legacyCodePattern.test(args)) return accounts.confirm(event.sender, destination, args);
       return '请发送 /vicar 确认 加上网页显示的 8 位口令。';
@@ -105,11 +100,12 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
       chat?.cancelWhisper(event.sender);
       return accounts.remove(event.sender);
     }
-    if (command !== '皮肤' || args) return '请发送 /vicar 帮助 查看用法。';
+    if (!['皮肤', '同步'].includes(command) || args) return '请发送 /vicar 帮助 查看用法。';
     const bound = accounts.get(event.sender);
     if (!bound) return '请先发送 /vicar 绑定。';
-    if (!bound.profile) return '当前没有同步 Minecraft 角色。创建角色后发送 /vicar 同步。';
-    return skins.preview(bound.profile);
+    const profile = await accounts.currentProfile(bound);
+    if (!profile) return '当前 Armorial 账号没有默认 Minecraft 角色。请先在 Armorial 创建角色。';
+    return skins.preview(profile);
   }
 
   async function reply(event, result) {

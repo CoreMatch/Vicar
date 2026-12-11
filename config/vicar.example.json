@@ -6,7 +6,8 @@
   "accounts": {
     "panelURL": "https://armorial.example.com/vicar",
     "armorialURL": "http://127.0.0.1:2778",
-    "yggdrasilURL": "http://127.0.0.1:2770"
+    "yggdrasilURL": "http://127.0.0.1:2770",
+    "profileLookup": { "clientIdEnv": "VICAR_PROFILE_CLIENT_ID", "clientSecretEnv": "VICAR_PROFILE_CLIENT_SECRET" }
   },
   "services": {
     "mc": {

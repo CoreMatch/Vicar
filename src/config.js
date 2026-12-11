@@ -43,7 +43,12 @@ export function loadConfig(role, path) {
       if (!['/vicar', '/botbridge'].includes(new URL(panelURL).pathname)) throw new Error('Set the Armorial panel URL to /vicar');
       const redisURL = raw.accounts.redisURLEnv ? environment(raw.accounts.redisURLEnv, 'Redis URL') : undefined;
       if (redisURL && !['redis:', 'rediss:'].includes(new URL(redisURL).protocol)) throw new Error('Invalid Redis URL');
-      accounts = { panelURL, redisURL, armorialURL: url(raw.accounts.armorialURL), yggdrasilURL: url(raw.accounts.yggdrasilURL) };
+      const lookup = raw.accounts.profileLookup;
+      const profileLookup = lookup && {
+        clientId: environment(lookup.clientIdEnv, 'profile lookup client ID'),
+        clientSecret: environment(lookup.clientSecretEnv, 'profile lookup client secret'),
+      };
+      accounts = { panelURL, redisURL, profileLookup, armorialURL: url(raw.accounts.armorialURL), yggdrasilURL: url(raw.accounts.yggdrasilURL) };
     }
     const services = Object.fromEntries(Object.entries(raw.services).map(([name, service]) => [name, {
       producerToken: token(service.producerTokenEnv), commandToken: token(service.commandTokenEnv),

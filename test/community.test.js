@@ -10,6 +10,7 @@ import { createBridge } from '../src/bridge.js';
 import { renderSkin } from '../src/skin-render.js';
 
 const profile = 'a'.repeat(32);
+const coreUUID = '1'.repeat(32);
 const hash = 'b'.repeat(64);
 const capeHash = 'c'.repeat(64);
 const auth = token => ({ authorization: 'Bearer ' + token });
@@ -33,6 +34,15 @@ async function fixture(t) {
     const user = new Map([['Bearer alice', { uid: 1, username: 'Alice' }], ['Bearer eve', { uid: 2, username: 'Eve' }]])
       .get(request.headers.authorization);
     const json = (data, status = 200) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
+    if (request.url === '/oauth/token' && request.headers.authorization === 'Basic ' + Buffer.from('vicar:secret').toString('base64')) {
+      return json({ success: true, data: { access_token: 'service-token', expires_in: 60 } });
+    }
+    if (request.headers.authorization === 'Bearer service-token') {
+      if (request.url === '/services/users/by-uid/1') return json({ success: true, data: { uuid: coreUUID } });
+      if (request.url === '/admin/default-profile/' + coreUUID) {
+        return json({ success: true, data: { profile: defaultProfile && { id: defaultProfile } } });
+      }
+    }
     if (request.url === '/user') return user ? json({ success: true, data: user }) : json({ success: false }, 401);
     if (request.url === '/player/profile') return user ? json({ success: true, data: { profile: { id: defaultProfile } } }) : json({ success: false }, 401);
     if (request.url.endsWith('/profile/' + defaultProfile)) {
@@ -142,9 +152,9 @@ test('QQ help shows the group’s available actions and falls back to manual ins
   assert.equal(rich.sent.has('rich'), false);
 });
 
-test('QQ panels follow the binding and sync lifecycle and WebUI codes are scoped to the sender and group', async t => {
+test('QQ previews use the current default profile without requesting a new binding', async t => {
   const { accounts, requests, setDefaultProfile } = await fixture(t);
-  const bridge = harness({ accounts, enableChat: true });
+  const bridge = harness({ accounts: { ...accounts, profileLookup: { clientId: 'vicar', clientSecret: 'secret' } }, enableChat: true });
   t.after(() => bridge.app.close());
   const openPanel = async (id, sender, group) => {
     bridge.receive(id, '/vicar', sender, group);
@@ -169,7 +179,7 @@ test('QQ panels follow the binding and sync lifecycle and WebUI codes are scoped
 
   const expiredTicket = await start('expired-start');
   const pendingPanel = await openPanel('pending-panel');
-  const accountActions = ({ buttons }) => buttons.filter(button => ['bind', 'sync', 'confirm', 'unlink'].includes(button.id));
+  const accountActions = ({ buttons }) => buttons.filter(button => ['bind', 'confirm', 'unlink'].includes(button.id));
   assert.deepEqual(accountActions(pendingPanel).map(button => button.id), ['confirm']);
   assert.equal(pendingPanel.buttons[0].command, '确认 ');
   assert.equal(pendingPanel.buttons[0].enter, false);
@@ -203,26 +213,27 @@ test('QQ panels follow the binding and sync lifecycle and WebUI codes are scoped
   bridge.receive('replay', '/vicar 确认 ' + current.confirmation);
   assert.match(await bridge.reply('replay'), /无效/u);
   const boundPanel = await openPanel('bound-panel');
-  assert.deepEqual(boundPanel.buttons.map(button => button.id), ['sync', 'unlink', 'skin', 'shout', 'whisper', 'armorial']);
-  const [sync, unlink] = accountActions(boundPanel);
-  assert.equal(sync.enter, true);
+  assert.deepEqual(boundPanel.buttons.map(button => button.id), ['unlink', 'skin', 'shout', 'whisper', 'armorial']);
+  const [unlink] = accountActions(boundPanel);
   assert.equal(unlink.enter, false);
-  assert.match(boundPanel.text, /同步角色　\/vicar 同步/u);
   assert.match(boundPanel.text, /\/vicar 解绑/u);
+  assert.ok(!requests.includes('/oauth/token'));
   bridge.advance(16_000);
+  bridge.receive('preview-before-change', '/vicar 皮肤');
+  await bridge.reply('preview-before-change');
+  assert.ok(requests.includes('/sessionserver/session/minecraft/profile/' + profile));
   const updatedProfile = 'd'.repeat(32);
   setDefaultProfile(updatedProfile);
-  bridge.receive('sync-start', sync.command, 'aliceQQ', 'group', true);
-  const syncLink = await bridge.reply('sync-start');
-  assert.match(syncLink, /登录原 Armorial 账号/u);
-  assert.deepEqual((await openPanel('sync-panel')).buttons.map(button => button.id),
-    ['confirm', 'skin', 'shout', 'whisper', 'armorial']);
-  const syncCode = await claim(new URL(syncLink.split('\n').at(-1)).hash.slice(1));
-  bridge.receive('sync-confirm', '/vicar 确认 ' + syncCode.confirmation);
-  assert.match(await bridge.reply('sync-confirm'), /默认 Minecraft 角色已同步/u);
-  bridge.receive('sync-preview', '/vicar 皮肤');
-  await bridge.reply('sync-preview');
+  bridge.receive('preview-after-change', '/vicar 皮肤');
+  await bridge.reply('preview-after-change');
   assert.ok(requests.includes('/sessionserver/session/minecraft/profile/' + updatedProfile));
+  assert.equal(requests.filter(path => path === '/oauth/token').length, 1);
+  assert.equal(requests.filter(path => path === '/player/profile').length, 3);
+  setDefaultProfile(null);
+  bridge.receive('preview-no-profile', '/vicar 皮肤');
+  assert.match(await bridge.reply('preview-no-profile'), /没有默认 Minecraft 角色/u);
+  bridge.receive('bind-again', '/vicar 绑定');
+  assert.match(await bridge.reply('bind-again'), /当前 QQ 已绑定/u);
   bridge.advance(16_000);
   bridge.receive('unlink', '/vicar 解绑');
   assert.match(await bridge.reply('unlink'), /已解除/u);

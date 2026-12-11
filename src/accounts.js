@@ -4,6 +4,7 @@ import { boundedJSON, failure, fingerprint, plainText, success } from './http.js
 const lifetime = 10 * 60_000;
 const linkPattern = /^[A-Za-z0-9_-]{32}$/u;
 const profilePattern = /^[a-f0-9]{32}$/u;
+const bearerPattern = /^[A-Za-z0-9._~+/-]+=*$/u;
 const randomCode = bytes => randomBytes(bytes).toString('base64url');
 export const shortBindingCodePattern = /^[0-9]{8}$/u;
 const shortProof = (id, code) => fingerprint(`binding:${id}:${code}`);
@@ -29,6 +30,40 @@ export async function armorialUser(armorialURL, bearer) {
 
 export function createAccounts({ app, db, config, instance, clock }) {
   if (!config) return null;
+  let profileToken;
+  let tokenRequest;
+
+  async function requestProfileToken() {
+    const { clientId, clientSecret } = config.profileLookup;
+    const response = await fetch(config.armorialURL + '/oauth/token', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4000),
+      headers: { authorization: 'Basic ' + Buffer.from(`${clientId}:${clientSecret}`).toString('base64') },
+      body: new URLSearchParams({ grant_type: 'client_credentials', scope: 'ops.users.read' }),
+    });
+    const result = await boundedJSON(response);
+    const { access_token: value, expires_in: seconds } = result?.data ?? {};
+    if (!response.ok || result?.success !== true || typeof value !== 'string' || !bearerPattern.test(value)
+      || !Number.isFinite(seconds) || seconds <= 0) throw new Error('Profile lookup credential unavailable');
+    profileToken = { bearer: 'Bearer ' + value, expires: clock() + seconds * 1000 };
+    return profileToken.bearer;
+  }
+
+  async function currentProfile(binding) {
+    if (!config.profileLookup) return binding.profile;
+    if (!profileToken || profileToken.expires <= clock() + 30_000) {
+      tokenRequest ??= requestProfileToken().finally(() => { tokenRequest = undefined; });
+      await tokenRequest;
+    }
+    const bearer = profileToken.bearer;
+    const user = await upstream(config.armorialURL, `/services/users/by-uid/${binding.uid}`, 'GET', bearer);
+    if (!profilePattern.test(user?.uuid)) throw new Error('Invalid Core user UUID');
+    const result = await upstream(config.yggdrasilURL, `/admin/default-profile/${user.uuid}`, 'GET', bearer);
+    if (result?.profile === null) return null;
+    const id = result?.profile?.id;
+    if (!profilePattern.test(id)) throw new Error('Invalid default profile');
+    return id;
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS qq_binding (
       instance TEXT NOT NULL, sender TEXT NOT NULL, uid INTEGER NOT NULL,
@@ -99,14 +134,14 @@ export function createAccounts({ app, db, config, instance, clock }) {
 
   return {
     get: sender => bound.get(instance, sender),
+    currentProfile,
     hasPending: (sender, destination) => Boolean(findPending.get(instance, sender, destination, clock())),
-    start: db.transaction((sender, destination, syncOnly = false) => {
+    start: db.transaction((sender, destination) => {
       const existing = bound.get(instance, sender);
-      if (syncOnly && !existing) return '请先发送 /vicar 绑定，关联 Armorial 账号。';
+      if (existing) return '当前 QQ 已绑定 Armorial。发送 /vicar 皮肤 可预览默认角色。';
       clearRequest.run(instance, sender);
       const ticket = randomCode(24);
       putRequest.run(fingerprint(ticket), instance, sender, destination, clock() + lifetime);
-      if (existing) return `同步角色会更新皮肤预览使用的默认 Minecraft 角色。请登录原 Armorial 账号获取 8 位确认口令，并在 10 分钟内回到本群 @Vicar 发送口令：\n${config.panelURL}#${ticket}`;
       return `打开链接登录 Armorial，生成 8 位绑定口令。请在 10 分钟内回到本群 @Vicar 并发出口令，也可发送网页上的绑定指令：\n${config.panelURL}#${ticket}`;
     }),
     confirm: db.transaction((sender, destination, code) => {
@@ -115,14 +150,13 @@ export function createAccounts({ app, db, config, instance, clock }) {
         shortBindingCodePattern.test(code) ? shortProof(pending.id, code) : fingerprint(code), pending.id,
       );
       const existing = bound.get(instance, sender);
-      if (!candidate) return `口令无效或已过期。请发送 /vicar ${existing ? '同步' : '绑定'} 重新开始。`;
+      if (!candidate) return existing ? '口令无效或已过期。当前 QQ 已绑定 Armorial。' : '口令无效或已过期。请发送 /vicar 绑定 重新开始。';
       if (existing && existing.uid !== candidate.uid) return '请先发送 /vicar 解绑，再绑定其他 Armorial 账号。';
       const previousOwner = owner.get(instance, candidate.uid);
       if (previousOwner && previousOwner.sender !== sender) return '该 Armorial 账号已绑定其他 QQ，请先用原 QQ 解绑。';
       saveBinding.run(instance, sender, candidate.uid, candidate.name, candidate.profile);
       clearRequest.run(instance, sender);
-      if (existing) return candidate.profile ? '默认 Minecraft 角色已同步。发送 /vicar 皮肤 查看旋转预览。' : '当前 Armorial 账号没有 Minecraft 角色。创建角色后，再发送 /vicar 同步。';
-      return candidate.profile ? 'Armorial 绑定完成。发送 /vicar 皮肤 查看旋转预览。' : 'Armorial 绑定完成。创建 Minecraft 角色后，再发送 /vicar 同步。';
+      return candidate.profile ? 'Armorial 绑定完成。发送 /vicar 皮肤 查看旋转预览。' : 'Armorial 绑定完成。创建 Minecraft 角色后即可预览皮肤。';
     }),
     remove: db.transaction(sender => {
       clearRequest.run(instance, sender);
