@@ -93,7 +93,7 @@ test('QQ full-group fixtures route only exact commands with passive replies and 
 });
 
 test('A restart reports an interrupted send as unknown without sending again', async t => {
-  const workspace = await mkdtemp(join(tmpdir(), 'botbridge-test-'));
+  const workspace = await mkdtemp(join(tmpdir(), 'vicar-test-'));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const database = join(workspace, 'bridge.sqlite');
   const config = settings(database, 'http://127.0.0.1:1', 'http://127.0.0.1:2');

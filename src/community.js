@@ -4,16 +4,16 @@ import { createChat } from './chat.js';
 import { failure, fingerprint } from './http.js';
 import { createSkins } from './skins.js';
 
-const prefix = /^\/bb(?:[ \t]+([^ \t]+)(?:[ \t]+(.+))?)?$/u;
+const prefix = /^\/(?:vicar|bb)(?:[ \t]+([^ \t]+)(?:[ \t]+(.+))?)?$/u;
 const commands = new Set(['帮助', '绑定', '确认', '解绑', '皮肤', '喊话', '私聊']);
 const codePattern = /^[A-Za-z0-9_-]{16}$/u;
 const previewID = /^[A-Za-z0-9_-]{32}$/u;
 
 function instructions(accounts, chat) {
-  const lines = ['BotBridge 指令', '/bb 帮助　打开指令面板'];
-  if (accounts) lines.push('/bb 绑定　登录 Armorial 并绑定 QQ', '/bb 解绑　解除当前绑定', '/bb 皮肤　查看旋转皮肤');
-  if (chat) lines.push('/bb 喊话 内容　发到 Minecraft', '/bb 私聊 玩家名　打开网页输入私聊',
-    'Minecraft 内：/bb qq 内容　发到本群');
+  const lines = ['Vicar 指令', '/vicar 帮助　打开指令面板'];
+  if (accounts) lines.push('/vicar 绑定　登录 Armorial 并绑定 QQ', '/vicar 解绑　解除当前绑定', '/vicar 皮肤　查看旋转皮肤');
+  if (chat) lines.push('/vicar 喊话 内容　发到 Minecraft', '/vicar 私聊 玩家名　打开网页输入私聊',
+    'Minecraft 内：/vicar qq 内容　发到本群');
   else lines.push('本群未开启 Minecraft 互喊。');
   if (accounts) lines.push(accounts.panelURL);
   return lines.join('\n');
@@ -56,7 +56,7 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
     if (command === '帮助') return instructions(accountConfig, group.chat?.enabled);
     if (chat && group.chat?.enabled && ['喊话', '私聊'].includes(command)) {
       const bound = accounts.get(event.sender);
-      if (!bound) return '请先发送 /bb 绑定。';
+      if (!bound) return '请先发送 /vicar 绑定。';
       return command === '喊话' ? chat.shout(destination, bound, args) : chat.whisper(destination, event.sender, bound, args);
     }
     if (['喊话', '私聊'].includes(command)) return '本群未开启 Minecraft 互喊。';
@@ -67,10 +67,10 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
       chat?.cancelWhisper(event.sender);
       return accounts.remove(event.sender);
     }
-    if (command !== '皮肤' || args) return '请发送 /bb 帮助 查看用法。';
+    if (command !== '皮肤' || args) return '请发送 /vicar 帮助 查看用法。';
     const bound = accounts.get(event.sender);
-    if (!bound) return '请先发送 /bb 绑定。';
-    if (!bound.profile) return '绑定时没有 Minecraft 角色。创建角色后发送 /bb 绑定 同步。';
+    if (!bound) return '请先发送 /vicar 绑定。';
+    if (!bound.profile) return '绑定时没有 Minecraft 角色。创建角色后发送 /vicar 绑定 同步。';
     return skins.preview(bound.profile);
   }
 
@@ -82,7 +82,7 @@ export function createCommunity({ app, db, config, groups, adapter, clock, submi
     const id = randomBytes(24).toString('base64url');
     storePreview.run(fingerprint(id), result.gif, clock() + 10 * 60_000);
     capPreviews.run();
-    const link = new URL('/botbridge/v1/skin-previews/' + id + '.gif', accountConfig.panelURL).href;
+    const link = new URL(accountConfig.panelURL + '/v1/skin-previews/' + id + '.gif').href;
     const caption = '旋转皮肤 GIF：' + link;
     const delivered = await adapter.sendGIF?.(event.group, result.gif, event.id, caption);
     if (delivered?.status !== 'delivered') await adapter.send(event.group, caption, event.id);

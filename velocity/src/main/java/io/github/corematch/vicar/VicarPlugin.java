@@ -1,4 +1,4 @@
-package io.github.corematch.botbridge;
+package io.github.corematch.vicar;
 
 import com.google.gson.Gson;
 import com.google.inject.Inject;
@@ -33,8 +33,8 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
-@Plugin(id = "botbridge", name = "BotBridge", version = "1.0.0")
-public final class BotBridgePlugin {
+@Plugin(id = "vicar", name = "Vicar", version = "1.0.0")
+public final class VicarPlugin {
     private final ProxyServer proxy;
     private final Logger logger;
     private final Path dataDirectory;
@@ -49,7 +49,7 @@ public final class BotBridgePlugin {
     private String authorization;
 
     @Inject
-    public BotBridgePlugin(ProxyServer proxy, Logger logger, @DataDirectory Path dataDirectory) {
+    public VicarPlugin(ProxyServer proxy, Logger logger, @DataDirectory Path dataDirectory) {
         this.proxy = proxy;
         this.logger = logger;
         this.dataDirectory = dataDirectory;
@@ -62,11 +62,13 @@ public final class BotBridgePlugin {
             if (!"true".equals(config.getProperty("enabled"))) return;
             configure(config);
             var commands = proxy.getCommandManager();
-            if (commands.hasCommand("bb")) throw new IllegalArgumentException("The /bb command is already registered");
-            commands.register(commands.metaBuilder("bb").plugin(this).build(), new RelayCommand());
+            if (commands.hasCommand("vicar")) throw new IllegalArgumentException("The /vicar command is already registered");
+            var command = commands.metaBuilder("vicar").plugin(this);
+            if (!commands.hasCommand("bb")) command.aliases("bb");
+            commands.register(command.build(), new RelayCommand());
             poller = proxy.getScheduler().buildTask(this, this::poll).repeat(Duration.ofSeconds(1)).schedule();
         } catch (IOException | IllegalArgumentException error) {
-            logger.error("BotBridge chat configuration failed: {}", error.getMessage());
+            logger.error("Vicar chat configuration failed: {}", error.getMessage());
         }
     }
 
@@ -79,9 +81,14 @@ public final class BotBridgePlugin {
         Files.createDirectories(dataDirectory);
         Path path = dataDirectory.resolve("chat.properties");
         if (Files.notExists(path)) {
-            try (var defaults = BotBridgePlugin.class.getResourceAsStream("/chat.properties")) {
-                if (defaults == null) throw new IOException("Missing default chat configuration");
-                Files.copy(defaults, path);
+            Path legacy = dataDirectory.resolveSibling("botbridge").resolve("chat.properties");
+            if (Files.exists(legacy)) {
+                Files.copy(legacy, path);
+            } else {
+                try (var defaults = VicarPlugin.class.getResourceAsStream("/chat.properties")) {
+                    if (defaults == null) throw new IOException("Missing default chat configuration");
+                    Files.copy(defaults, path);
+                }
             }
         }
         var config = new Properties();
@@ -147,7 +154,7 @@ public final class BotBridgePlugin {
     }
 
     private void reportPollFailure() {
-        if (pollFailure.compareAndSet(false, true)) logger.warn("BotBridge chat is unavailable");
+        if (pollFailure.compareAndSet(false, true)) logger.warn("Vicar chat is unavailable");
     }
 
     private void deliver(HttpResponse<String> response) {
@@ -160,7 +167,7 @@ public final class BotBridgePlugin {
             reportPollFailure();
             return;
         }
-        if (pollFailure.getAndSet(false)) logger.info("BotBridge chat is available");
+        if (pollFailure.getAndSet(false)) logger.info("Vicar chat is available");
         Collection<Player> players = proxy.getAllPlayers();
         for (var message : envelope.data.messages) {
             if (message.target == null) {
@@ -183,7 +190,7 @@ public final class BotBridgePlugin {
             if (!(invocation.source() instanceof Player player)) return;
             String[] args = invocation.arguments();
             if (args.length < 2 || !"qq".equalsIgnoreCase(args[0])) {
-                player.sendMessage(Component.text("用法：/bb qq 内容（最多 200 字）"));
+                player.sendMessage(Component.text("用法：/vicar qq 内容（最多 200 字）"));
                 return;
             }
             if (!selected(player)) {
@@ -204,7 +211,7 @@ public final class BotBridgePlugin {
                     .header("Idempotency-Key", UUID.randomUUID().toString()).build();
                 http.sendAsync(submission, HttpResponse.BodyHandlers.discarding()).whenComplete((response, error) -> {
                     submissions.release();
-                    String feedback = error != null ? "暂时无法连接 BotBridge。" : switch (response.statusCode()) {
+                    String feedback = error != null ? "暂时无法连接 Vicar。" : switch (response.statusCode()) {
                         case 200, 202 -> "已排队发送到 QQ 群。";
                         case 400 -> "消息包含不支持的内容。";
                         case 429 -> "QQ 群转发次数已达上限，请稍后再试。";
@@ -214,7 +221,7 @@ public final class BotBridgePlugin {
                 });
             } catch (RuntimeException error) {
                 submissions.release();
-                player.sendMessage(Component.text("暂时无法连接 BotBridge。"));
+                player.sendMessage(Component.text("暂时无法连接 Vicar。"));
             }
         }
     }

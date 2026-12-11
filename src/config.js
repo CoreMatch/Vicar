@@ -40,7 +40,7 @@ export function loadConfig(role, path) {
     let accounts;
     if (raw.accounts) {
       const panelURL = url(raw.accounts.panelURL);
-      if (new URL(panelURL).pathname !== '/botbridge') throw new Error('Set the Armorial panel URL to /botbridge');
+      if (!['/vicar', '/botbridge'].includes(new URL(panelURL).pathname)) throw new Error('Set the Armorial panel URL to /vicar');
       const redisURL = raw.accounts.redisURLEnv ? environment(raw.accounts.redisURLEnv, 'Redis URL') : undefined;
       if (redisURL && !['redis:', 'rediss:'].includes(new URL(redisURL).protocol)) throw new Error('Invalid Redis URL');
       accounts = { panelURL, redisURL, armorialURL: url(raw.accounts.armorialURL), yggdrasilURL: url(raw.accounts.yggdrasilURL) };

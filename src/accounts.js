@@ -97,14 +97,14 @@ export function createAccounts({ app, db, config, instance, clock }) {
     }),
     confirm: db.transaction((sender, destination, code) => {
       const candidate = getCandidate.get(fingerprint(code), instance, sender, destination, clock());
-      if (!candidate) return '确认码无效或已过期。请发送 /bb 绑定 重新开始。';
+      if (!candidate) return '确认码无效或已过期。请发送 /vicar 绑定 重新开始。';
       const existing = bound.get(instance, sender);
-      if (existing && existing.uid !== candidate.uid) return '请先发送 /bb 解绑，再绑定其他 Armorial 账号。';
+      if (existing && existing.uid !== candidate.uid) return '请先发送 /vicar 解绑，再绑定其他 Armorial 账号。';
       const previousOwner = owner.get(instance, candidate.uid);
       if (previousOwner && previousOwner.sender !== sender) return '该 Armorial 账号已绑定其他 QQ，请先用原 QQ 解绑。';
       saveBinding.run(instance, sender, candidate.uid, candidate.name, candidate.profile);
       clearRequest.run(instance, sender);
-      return candidate.profile ? 'Armorial 绑定完成。发送 /bb 皮肤 查看旋转预览。' : 'Armorial 绑定完成。创建 Minecraft 角色后，再发送 /bb 绑定 同步角色。';
+      return candidate.profile ? 'Armorial 绑定完成。发送 /vicar 皮肤 查看旋转预览。' : 'Armorial 绑定完成。创建 Minecraft 角色后，再发送 /vicar 绑定 同步角色。';
     }),
     remove: db.transaction(sender => {
       clearRequest.run(instance, sender);

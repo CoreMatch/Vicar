@@ -34,7 +34,7 @@ async function fixture(t) {
   await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => upstream.close(resolve)));
   const origin = `http://127.0.0.1:${upstream.address().port}`;
-  const accounts = { armorialURL: origin, yggdrasilURL: origin, panelURL: 'https://armorial.example.test/botbridge' };
+  const accounts = { armorialURL: origin, yggdrasilURL: origin, panelURL: 'https://armorial.example.test/vicar' };
   return { accounts, requests };
 }
 
@@ -78,12 +78,12 @@ function harness(config) {
     assert.equal(alice.statusCode, 200);
     assert.equal(eve.statusCode, 200);
     const { confirmation } = alice.json().data;
-    receive('wrong-sender', '/bb 确认 ' + confirmation, 'eveQQ');
+    receive('wrong-sender', '/vicar 确认 ' + confirmation, 'eveQQ');
     assert.match(await reply('wrong-sender'), /无效/u);
-    receive('wrong-group', '/bb 确认 ' + confirmation, 'aliceQQ', 'another-group');
+    receive('wrong-group', '/vicar 确认 ' + confirmation, 'aliceQQ', 'another-group');
     assert.match(await reply('wrong-group'), /无效/u);
     now += 16_000;
-    receive('confirm', '/bb 确认 ' + confirmation);
+    receive('confirm', '/vicar 确认 ' + confirmation);
     assert.match(await reply('confirm'), /绑定完成/u);
     assert.equal((await post('bindings/claim', { ticket }, 'alice')).statusCode, 404);
   }
@@ -92,7 +92,7 @@ function harness(config) {
 
 test('verified QQ binding survives restart and previews render a looping GIF with a QQ-safe link', async t => {
   const { accounts, requests } = await fixture(t);
-  const root = await mkdtemp(join(tmpdir(), 'botbridge-community-'));
+  const root = await mkdtemp(join(tmpdir(), 'vicar-community-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const config = { accounts, database: join(root, 'bridge.sqlite') };
   const original = harness(config);
@@ -104,8 +104,9 @@ test('verified QQ binding survives restart and previews render a looping GIF wit
   const bridge = harness(config);
   t.after(() => bridge.app.close());
 
-  bridge.receive('preview', '/bb 皮肤');
+  bridge.receive('preview', '/vicar 皮肤');
   const link = (await bridge.reply('preview')).match(/https:\/\/[^\s]+/u)[0];
+  assert.match(new URL(link).pathname, /^\/vicar\/v1\/skin-previews\//u);
   const media = bridge.media.get('preview');
   assert.equal(media.group, 'group');
   assert.equal(media.gif.subarray(0, 6).toString(), 'GIF89a');
@@ -113,15 +114,15 @@ test('verified QQ binding survives restart and previews render a looping GIF wit
   assert.equal(media.gif.readUInt16LE(6), 128);
   assert.equal(media.gif.readUInt16LE(8), 144);
   assert.ok(requests.includes('/textures/' + hash));
-  const preview = await bridge.app.inject({ url: new URL(link).pathname.replace('/botbridge', '') });
+  const preview = await bridge.app.inject({ url: new URL(link).pathname.replace('/vicar', '') });
   assert.equal(preview.headers['content-type'], 'image/gif');
   assert.deepEqual(preview.rawPayload, media.gif);
   bridge.advance(601_000);
-  assert.equal((await bridge.app.inject({ url: new URL(link).pathname.replace('/botbridge', '') })).statusCode, 404);
+  assert.equal((await bridge.app.inject({ url: new URL(link).pathname.replace('/vicar', '') })).statusCode, 404);
 
-  bridge.receive('unlink', '/bb 解绑');
+  bridge.receive('unlink', '/vicar 解绑');
   assert.match(await bridge.reply('unlink'), /已解除/u);
-  bridge.receive('after-unlink', '/bb 皮肤');
+  bridge.receive('after-unlink', '/vicar 皮肤');
   assert.match(await bridge.reply('after-unlink'), /先发送/u);
 });
 
@@ -129,7 +130,7 @@ test('chat is opt-in, only prefixed QQ commands relay, whispers are scoped to th
   const { accounts } = await fixture(t);
   const off = harness({ accounts });
   try {
-    off.receive('off', '/bb 喊话 打招呼');
+    off.receive('off', '/vicar 喊话 打招呼');
     assert.match(await off.reply('off'), /未开启/u);
     assert.equal((await off.post('chat/community/messages', { player: 'Player', text: 'hi' }, 'relay')).statusCode, 404);
   } finally {
@@ -145,20 +146,20 @@ test('chat is opt-in, only prefixed QQ commands relay, whispers are scoped to th
   assert.equal((await bridge.post('chat/community/deliveries', { players: [] }, 'wrong')).statusCode, 401);
   await poll();
   bridge.receive('normal', '普通聊天');
-  bridge.receive('shout', '/bb 喊话 你好');
-  bridge.receive('shout', '/bb 喊话 你好');
+  bridge.receive('shout', '/vicar 喊话 你好');
+  bridge.receive('shout', '/vicar 喊话 你好');
   await bridge.reply('shout');
   const [shout] = await inbox();
   assert.deepEqual({ ...shout, id: undefined }, { id: undefined, sender: 'Alice', text: '你好', target: null });
   assert.deepEqual(await inbox(), []);
   assert.equal(bridge.sent.has('normal'), false);
 
-  bridge.receive('whisper-public', '/bb 私聊 Player 不应转发的内容');
+  bridge.receive('whisper-public', '/vicar 私聊 Player 不应转发的内容');
   assert.match(await bridge.reply('whisper-public'), /用法/u);
   assert.deepEqual(await inbox(), []);
   bridge.advance(16_000);
   await poll();
-  bridge.receive('whisper', '/bb 私聊 Player');
+  bridge.receive('whisper', '/vicar 私聊 Player');
   const ticket = (await bridge.reply('whisper')).split('#whisper.')[1];
   assert.equal((await bridge.post('chat/whispers', { ticket, text: '私聊正文' }, 'eve')).statusCode, 403);
   await poll(['Other']);

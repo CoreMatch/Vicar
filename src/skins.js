@@ -30,7 +30,7 @@ export function createSkins(config) {
   }
 
   async function generate(hash, slim) {
-    const key = `botbridge:skin:v1:${hash}:${slim ? 'slim' : 'wide'}`;
+    const key = `vicar:skin:v1:${hash}:${slim ? 'slim' : 'wide'}`;
     if (redis?.isReady) {
       const cached = await redis.withCommandOptions({ timeout: 400 }).get(key).catch(() => null);
       if (cached) return Buffer.from(cached, 'base64');
@@ -50,7 +50,7 @@ export function createSkins(config) {
       const response = await request('/sessionserver/session/minecraft/profile/' + profile);
       if (response.status === 404) {
         await response.body?.cancel();
-        return '找不到绑定的 Minecraft 角色。请发送 /bb 绑定 同步角色。';
+        return '找不到绑定的 Minecraft 角色。请发送 /vicar 绑定 同步角色。';
       }
       if (!response.ok) {
         await response.body?.cancel();

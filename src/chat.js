@@ -134,14 +134,14 @@ export function createChat({ app, db, groups, accounts, accountConfig, instance,
   return {
     shout(destination, bound, value) {
       const text = maxText(value);
-      if (!text) return '用法：/bb 喊话 内容（最多 200 字）';
+      if (!text) return '用法：/vicar 喊话 内容（最多 200 字）';
       const problem = enqueue(destination, bound.name, null, text);
       if (problem === 'offline') return 'Minecraft 聊天暂未连接，请稍后再试。';
       if (problem === 'busy') return '消息太多，请稍后再试。';
       return '已排队发送到 Minecraft。';
     },
     whisper: db.transaction((destination, sender, bound, target) => {
-      if (!playerPattern.test(target)) return '用法：/bb 私聊 玩家名。请在打开的网页里输入私聊内容。';
+      if (!playerPattern.test(target)) return '用法：/vicar 私聊 玩家名。请在打开的网页里输入私聊内容。';
       const problem = unavailable(destination, target);
       if (problem === 'offline') return 'Minecraft 聊天暂未连接，请稍后再试。';
       if (problem === 'player_offline') return '该玩家当前不在线，请核对玩家名。';

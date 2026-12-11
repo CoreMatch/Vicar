@@ -1,8 +1,8 @@
-# BotBridge
+# Vicar
 
-BotBridge connects QQ groups to Armorial accounts and Minecraft. It provides account linking, rotating skin GIFs, opt-in chat relay, and service status commands.
+Vicar connects QQ groups to Armorial accounts and Minecraft. It provides account linking, rotating skin GIFs, opt-in chat relay, and service status commands.
 
-[Commands and deployment](https://wiki.mcnb.dev/deploy/botbridge) · [BotBridge v1 specification](https://github.com/CoreMatch/MC-Contract/blob/main/docs/dev/BotBridge/BotBridge-v1-Draft.md) · [OpenAPI](https://github.com/CoreMatch/MC-Contract/blob/main/docs/api/openapi/botbridge-v1.yaml)
+[Commands and deployment](https://wiki.mcnb.dev/deploy/vicar) · [Vicar v1 specification](https://github.com/CoreMatch/MC-Contract/blob/main/docs/dev/Vicar/Vicar-v1-Draft.md) · [OpenAPI](https://github.com/CoreMatch/MC-Contract/blob/main/docs/api/openapi/vicar-v1.yaml)
 
 ## Run
 
@@ -11,7 +11,7 @@ Install Node.js 24 and run `npm ci`. To exercise both directions without QQ cred
 Run each role with its own configuration file. The example files bind to loopback for local testing. For cross-host calls, configure `host`, `tls.cert`, `tls.key` and the peer HTTPS URLs. Use `NODE_EXTRA_CA_CERTS` for a privately issued certificate if necessary.
 
 ```sh
-npm start -- bridge config/bridge.example.json
+npm start -- bridge config/vicar.example.json
 npm start -- mc config/mc.example.json
 npm start -- ha config/ha.example.json
 ```
