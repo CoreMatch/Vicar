@@ -14,12 +14,14 @@ import shutil
 import shlex
 import sqlite3
 import signal
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from uuid import uuid4
@@ -37,6 +39,7 @@ NODE_PROJECTS = Path("/www/server/nodejs/vhost")
 GO_PIDS = Path("/var/tmp/gopids")
 LEGACY_UNIT = Path("/etc/systemd/system/vicar@.service")
 ROLES = {"ha": 2804, "mc": 2803, "bridge": 2802}
+VICAR_LAN_CA = CONFIG / "tls/lan-ca.crt"
 CORE_URL = "http://127.0.0.1:2778"
 SDK_URL = CORE_URL + "/services/sdk-packages"
 BUILD_URL = "http://127.0.0.1:2704/api/build"
@@ -54,8 +57,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def http(url, *, method="GET", headers=None, data=None, statuses=(200,), timeout=5):
     request = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    handlers = [NoRedirect()]
+    endpoint = urllib.parse.urlsplit(url)
+    if (
+        endpoint.scheme == "https"
+        and endpoint.hostname == "127.0.0.1"
+        and endpoint.port in ROLES.values()
+        and VICAR_LAN_CA.is_file()
+    ):
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=VICAR_LAN_CA)
+        handlers.append(urllib.request.HTTPSHandler(context=context))
     try:
-        response = urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout)
+        response = urllib.request.build_opener(*handlers).open(request, timeout=timeout)
     except urllib.error.HTTPError as error:
         response = error
     except (OSError, TimeoutError) as error:
@@ -302,12 +316,18 @@ def is_go_release(root):
     return all((root / "bin" / role).is_file() for role in ROLES)
 
 
+def role_url(role, path):
+    config = json.loads((CONFIG / f"{role}.json").read_text())
+    scheme = "https" if config.get("tls") else "http"
+    return f"{scheme}://127.0.0.1:{ROLES[role]}{path}"
+
+
 def verify_go(role):
     if not go_project(role) or not go_pid(role):
         raise DeployError(f"aaPanel did not record the Go process for {role}")
     if checksum(panel_exe(role)) != checksum(VICAR / "current/bin" / role):
         raise DeployError(f"aaPanel binary for {role} differs from the current release")
-    ready(f"http://127.0.0.1:{ROLES[role]}/readyz")
+    ready(role_url(role, "/readyz"))
 
 
 def restart_role(role):
@@ -327,7 +347,7 @@ def restart_role(role):
             panel_call("Go", "remove_project", project_name=go_name(role))
         if role_pid(role) is None:
             run("/bin/bash", NODE_PROJECTS / "scripts" / f"vicar_{role}.sh", quiet=True, timeout=15)
-        ready(f"http://127.0.0.1:{ROLES[role]}/readyz")
+        ready(role_url(role, "/readyz"))
         if not role_pid(role):
             raise DeployError(f"aaPanel did not record the restored Node process for {role}")
     print(f"Vicar {role} ready under aaPanel", flush=True)
@@ -347,7 +367,7 @@ def vicar_preflight():
         role_config = json.loads((CONFIG / f"{role}.json").read_text())
         if not Path(role_config["database"]).is_absolute() or role_config["port"] != port:
             raise DeployError(f"Expected an absolute SQLite path and the registered port for {role}")
-        http(f"http://127.0.0.1:{port}/healthz")
+        http(role_url(role, "/healthz"))
     return previous
 
 
