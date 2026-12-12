@@ -1,6 +1,11 @@
 package monitor
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,5 +71,65 @@ func TestTransitionBaselineDebounceAndRecovery(t *testing.T) {
 	notices(0)
 	if err := db.QueryRow("SELECT COUNT(*) FROM notice_routes").Scan(&routes); err != nil || routes != 0 {
 		t.Fatal("stale routes", routes, err)
+	}
+}
+
+func TestIndependentBridges(t *testing.T) {
+	db, closeDB, err := bridgeapi.OpenSQLite(":memory:", schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	receiver := func(destination, token string, status int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var data map[string]string
+			if json.NewDecoder(r.Body).Decode(&data) != nil || data["destination"] != destination || r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("Idempotency-Key") == "" {
+				t.Error("misrouted notice", destination)
+			}
+			w.WriteHeader(status)
+		}))
+	}
+	for i, name := range []string{"CMD", "SEND", "TG_CMD", "TG_SEND"} {
+		t.Setenv(name, strings.Repeat(string(rune('a'+i)), 32))
+	}
+	first := receiver("primary", strings.Repeat("b", 32), 503)
+	defer first.Close()
+	second := receiver("secondary", strings.Repeat("d", 32), 202)
+	defer second.Close()
+	cfg := Config{Listener: bridgeapi.Listener{Database: ":memory:", Port: 8361}, BridgeURL: first.URL, Destination: "primary", CommandTokenEnv: "CMD", ProducerTokenEnv: "SEND", AdditionalBridges: []Bridge{{BridgeURL: second.URL, Destination: "secondary", CommandTokenEnv: "TG_CMD", ProducerTokenEnv: "TG_SEND"}}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s := service{db: db, config: cfg, ctx: t.Context(), client: first.Client(), profile: Profile{Command: "mc.status", Reply: func(string, Snapshot) string { return "online" }}}
+	s.healthy.Store(true)
+	for _, b := range cfg.bridges() {
+		for _, destination := range []string{"primary", "secondary"} {
+			event := bridgeapi.Command{SpecVersion: "1.0", ID: "test", Source: "urn:test", Type: bridgeapi.CommandType, Time: time.Now(), DataContentType: "application/json", Data: bridgeapi.CommandData{Destination: destination, Locale: "en", Command: "mc.status"}}
+			data, _ := json.Marshal(event)
+			r := httptest.NewRequest("POST", "/v1/commands", bytes.NewReader(data))
+			r.Header.Set("Content-Type", "application/cloudevents+json")
+			r.Header.Set("Authorization", "Bearer "+b.commandToken)
+			w := httptest.NewRecorder()
+			s.command(w, r)
+			want := 403
+			if destination == b.Destination {
+				want = 200
+			}
+			if w.Code != want {
+				t.Fatal(destination, w.Code, w.Body)
+			}
+		}
+		if _, err := db.Exec("INSERT INTO notices VALUES (?, 'test', 1)", b.Destination); err != nil {
+			t.Fatal(err)
+		}
+		s.send(b, b.Destination, "test")
+	}
+	var id string
+	if err := db.QueryRow("SELECT group_concat(id) FROM notices").Scan(&id); err != nil || id != "primary" {
+		t.Fatal(id, err)
+	}
+	cfg.AdditionalBridges[0].ProducerTokenEnv = "CMD"
+	if cfg.Validate() == nil {
+		t.Fatal("accepted shared credential")
 	}
 }
