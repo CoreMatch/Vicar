@@ -30,20 +30,38 @@ CREATE TABLE IF NOT EXISTS samples (
 CREATE TABLE IF NOT EXISTS capability (
 	id TEXT PRIMARY KEY, notified TEXT NOT NULL, pending_at INTEGER, last_sent INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS notice_routes (
+ id TEXT PRIMARY KEY REFERENCES notices(id) ON DELETE CASCADE, route TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS notices (
 	id TEXT PRIMARY KEY, text TEXT NOT NULL, created INTEGER NOT NULL
 );`
 
 type Config struct {
 	bridgeapi.Listener
-	Destination      string `json:"destination"`
-	Locale           string `json:"locale"`
-	CommandTokenEnv  string `json:"commandTokenEnv"`
-	ProducerTokenEnv string `json:"producerTokenEnv"`
-	BridgeURL        string `json:"bridgeURL"`
-	commandToken     string
-	producerToken    string
+	AdditionalBridges []Bridge `json:"additionalBridges"`
+	Destination       string   `json:"destination"`
+	Locale            string   `json:"locale"`
+	CommandTokenEnv   string   `json:"commandTokenEnv"`
+	ProducerTokenEnv  string   `json:"producerTokenEnv"`
+	BridgeURL         string   `json:"bridgeURL"`
+	commandToken      string
+	producerToken     string
 }
+
+type Bridge struct {
+	Destination                 string `json:"destination"`
+	CommandTokenEnv             string `json:"commandTokenEnv"`
+	ProducerTokenEnv            string `json:"producerTokenEnv"`
+	BridgeURL                   string `json:"bridgeURL"`
+	commandToken, producerToken string
+}
+
+func (c Config) bridges() []Bridge {
+	return append([]Bridge{{Destination: c.Destination, BridgeURL: c.BridgeURL, commandToken: c.commandToken, producerToken: c.producerToken}}, c.AdditionalBridges...)
+}
+
+func (b Bridge) key() string { return bridgeapi.Fingerprint(b.BridgeURL + "\x00" + b.Destination) }
 
 // LoadConfig decodes the shared settings together with the caller's target fields.
 func LoadConfig(path string, config *Config, target any) error {
@@ -84,7 +102,37 @@ func (config *Config) Validate() error {
 		return errors.New("configure independent directional credentials")
 	}
 	config.BridgeURL, err = bridgeapi.ServiceURL(config.BridgeURL, false)
-	return err
+	if err != nil {
+		return err
+	}
+	used := map[string]bool{config.commandToken: true, config.producerToken: true}
+	routes := map[string]bool{config.bridges()[0].key(): true}
+	for i := range config.AdditionalBridges {
+		b := &config.AdditionalBridges[i]
+		if !bridgeapi.DestinationPattern.MatchString(b.Destination) {
+			return errors.New("invalid bridge destination")
+		}
+		if b.BridgeURL, err = bridgeapi.ServiceURL(b.BridgeURL, false); err != nil {
+			return err
+		}
+		if routes[b.key()] {
+			return errors.New("duplicate bridge destination")
+		}
+		routes[b.key()] = true
+		if b.commandToken, err = bridgeapi.Token(b.CommandTokenEnv); err != nil {
+			return err
+		}
+		if b.producerToken, err = bridgeapi.Token(b.ProducerTokenEnv); err != nil {
+			return err
+		}
+		for _, token := range []string{b.commandToken, b.producerToken} {
+			if used[token] {
+				return errors.New("configure independent bridge credentials")
+			}
+			used[token] = true
+		}
+	}
+	return nil
 }
 
 type Result struct {
@@ -283,7 +331,14 @@ func (s *service) trigger(check Check) <-chan struct{} {
 }
 
 func (s *service) command(w http.ResponseWriter, r *http.Request) {
-	if !bridgeapi.Authorized(r.Header.Get("Authorization"), s.config.commandToken) {
+	var destination string
+	for _, b := range s.config.bridges() {
+		if bridgeapi.Authorized(r.Header.Get("Authorization"), b.commandToken) {
+			destination = b.Destination
+			break
+		}
+	}
+	if destination == "" {
 		bridgeapi.Failure(w, 401, "invalid_credentials", "Invalid bridge credential")
 		return
 	}
@@ -303,7 +358,7 @@ func (s *service) command(w http.ResponseWriter, r *http.Request) {
 		bridgeapi.Failure(w, 400, "invalid_request", "Invalid command event")
 		return
 	}
-	if event.Data.Destination != s.config.Destination {
+	if event.Data.Destination != destination {
 		bridgeapi.Failure(w, 403, "insufficient_auth_level", "Destination is not authorized")
 		return
 	}
@@ -422,8 +477,14 @@ func (s *service) changes(now time.Time) error {
 			}
 		}
 		text := s.profile.Notice(s.config.Locale, replies, now)
-		if _, err := tx.Exec("INSERT INTO notices VALUES (?,?,?)", uuid.NewString(), text, now.UnixMilli()); err != nil {
-			return err
+		for _, b := range s.config.bridges() {
+			id := uuid.NewString()
+			if _, err := tx.Exec("INSERT INTO notices VALUES (?,?,?)", id, text, now.UnixMilli()); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("INSERT INTO notice_routes VALUES (?,?)", id, b.key()); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = tx.Exec("DELETE FROM notices WHERE created<=?", now.Add(-2*time.Minute).UnixMilli())
@@ -433,18 +494,18 @@ func (s *service) changes(now time.Time) error {
 	return tx.Commit()
 }
 
-func (s *service) send(id, text string) {
-	body, err := json.Marshal(map[string]string{"destination": s.config.Destination, "text": text})
+func (s *service) send(b Bridge, id, text string) {
+	body, err := json.Marshal(map[string]string{"destination": b.Destination, "text": text})
 	if err != nil {
 		s.failed(err)
 		return
 	}
-	request, err := http.NewRequestWithContext(s.ctx, "POST", s.config.BridgeURL+"/v1/messages", bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(s.ctx, "POST", b.BridgeURL+"/v1/messages", bytes.NewReader(body))
 	if err != nil {
 		s.failed(err)
 		return
 	}
-	request.Header.Set("Authorization", "Bearer "+s.config.producerToken)
+	request.Header.Set("Authorization", "Bearer "+b.producerToken)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Idempotency-Key", id)
 	response, err := s.client.Do(request)
@@ -471,7 +532,8 @@ func (s *service) run() {
 	defer ticker.Stop()
 	due := make(map[string]time.Time)
 	var nextSend time.Time
-	var sending <-chan struct{}
+	bridges := s.config.bridges()
+	sending := make([]<-chan struct{}, len(bridges))
 	for {
 		if s.ctx.Err() != nil {
 			return
@@ -485,24 +547,27 @@ func (s *service) run() {
 				}
 			}
 			s.failed(s.changes(now))
-			if sending != nil {
-				select {
-				case <-sending:
-					sending = nil
-				default:
-				}
-			}
-			if s.healthy.Load() && sending == nil && !now.Before(nextSend) {
-				var id, text string
-				err := s.db.QueryRow("SELECT id,text FROM notices ORDER BY created LIMIT 1").Scan(&id, &text)
-				switch {
-				case err == nil:
-					nextSend = now.Add(5 * time.Second)
-					done := make(chan struct{})
-					sending = done
-					s.wg.Go(func() { defer close(done); s.send(id, text) })
-				case !errors.Is(err, sql.ErrNoRows):
-					s.failed(fmt.Errorf("read pending notice: %w", err))
+			if s.healthy.Load() && !now.Before(nextSend) {
+				nextSend = now.Add(5 * time.Second)
+				for i, b := range bridges {
+					if sending[i] != nil {
+						select {
+						case <-sending[i]:
+						default:
+							continue
+						}
+					}
+					var id, text string
+					err := s.db.QueryRow(`SELECT id,text FROM notices LEFT JOIN notice_routes USING(id)
+ WHERE route=? OR (route IS NULL AND ?) ORDER BY created LIMIT 1`, b.key(), i == 0).Scan(&id, &text)
+					switch {
+					case err == nil:
+						done := make(chan struct{})
+						sending[i] = done
+						s.wg.Go(func() { defer close(done); s.send(b, id, text) })
+					case !errors.Is(err, sql.ErrNoRows):
+						s.failed(fmt.Errorf("read pending notice: %w", err))
+					}
 				}
 			}
 		}

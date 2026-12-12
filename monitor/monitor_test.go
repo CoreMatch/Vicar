@@ -53,6 +53,18 @@ func TestTransitionBaselineDebounceAndRecovery(t *testing.T) {
 	notices(0)
 	record(false, 1)
 	notices(1)
+	s.config.AdditionalBridges = []Bridge{{BridgeURL: "http://127.0.0.1:8363"}, {BridgeURL: "http://127.0.0.1:8364"}}
 	record(true, 2)
-	notices(2)
+	notices(4)
+	var routes int
+	if err := db.QueryRow("SELECT COUNT(DISTINCT route) FROM notice_routes").Scan(&routes); err != nil || routes != 3 {
+		t.Fatalf("got %d routes, %v", routes, err)
+	}
+	if err := s.changes(now.Add(3 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	notices(0)
+	if err := db.QueryRow("SELECT COUNT(*) FROM notice_routes").Scan(&routes); err != nil || routes != 0 {
+		t.Fatal("stale routes", routes, err)
+	}
 }
