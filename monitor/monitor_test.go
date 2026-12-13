@@ -19,10 +19,12 @@ func TestTransitionBaselineDebounceAndRecovery(t *testing.T) {
 	}
 	defer closeDB()
 	check := Check{ID: "mc.health", Interval: 30 * time.Second}
-	s := &service{db: db, checks: map[string]Check{check.ID: check}, profile: Profile{
-		Capabilities: []string{"mc"},
-		Notice:       func(_ string, changes []Change, _ time.Time) string { return changes[0].State },
-	}}
+	s := &service{db: db, checks: map[string]Check{check.ID: check},
+		config: Config{AdditionalBridges: []Bridge{{BridgeURL: "http://127.0.0.1:2805"}, {BridgeURL: "http://127.0.0.1:2806"}}},
+		profile: Profile{
+			Capabilities: []string{"mc"},
+			Notice:       func(_ string, changes []Change, _ time.Time) string { return changes[0].State },
+		}}
 	// Begin with a SQLite observation written in the existing v1 format.
 	now := time.Now()
 	_, err = db.Exec("INSERT INTO samples VALUES ('mc.health',NULL,1,1,?,?)",
@@ -57,10 +59,18 @@ func TestTransitionBaselineDebounceAndRecovery(t *testing.T) {
 	record(false, 2)
 	notices(0)
 	record(false, 1)
-	notices(1)
-	s.config.AdditionalBridges = []Bridge{{BridgeURL: "http://127.0.0.1:8363"}, {BridgeURL: "http://127.0.0.1:8364"}}
+	notices(3)
+	for range 3 {
+		var id string
+		if err := db.QueryRow("SELECT id FROM notices LIMIT 1").Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.settleNotice(id, acceptedDelivery, now); err != nil {
+			t.Fatal(err)
+		}
+	}
 	record(true, 2)
-	notices(4)
+	notices(3)
 	var routes int
 	if err := db.QueryRow("SELECT COUNT(DISTINCT route) FROM notice_routes").Scan(&routes); err != nil || routes != 3 {
 		t.Fatalf("got %d routes, %v", routes, err)
@@ -96,7 +106,7 @@ func TestIndependentBridges(t *testing.T) {
 	defer first.Close()
 	second := receiver("secondary", strings.Repeat("d", 32), 202)
 	defer second.Close()
-	cfg := Config{Listener: bridgeapi.Listener{Database: ":memory:", Port: 8361}, BridgeURL: first.URL, Destination: "primary", CommandTokenEnv: "CMD", ProducerTokenEnv: "SEND", AdditionalBridges: []Bridge{{BridgeURL: second.URL, Destination: "secondary", CommandTokenEnv: "TG_CMD", ProducerTokenEnv: "TG_SEND"}}}
+	cfg := Config{Listener: bridgeapi.Listener{Database: ":memory:", Port: 2803}, BridgeURL: first.URL, Destination: "primary", CommandTokenEnv: "CMD", ProducerTokenEnv: "SEND", AdditionalBridges: []Bridge{{BridgeURL: second.URL, Destination: "secondary", CommandTokenEnv: "TG_CMD", ProducerTokenEnv: "TG_SEND"}}}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +129,7 @@ func TestIndependentBridges(t *testing.T) {
 				t.Fatal(destination, w.Code, w.Body)
 			}
 		}
-		if _, err := db.Exec("INSERT INTO notices VALUES (?, 'test', 1)", b.Destination); err != nil {
+		if _, err := db.Exec("INSERT INTO notices VALUES (?, 'test', ?)", b.Destination, time.Now().UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
 		s.send(b, b.Destination, "test")

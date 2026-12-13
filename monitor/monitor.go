@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/CoreMatch/Vicar/bridgeapi"
-	"github.com/google/uuid"
 )
 
 const schema = `
@@ -35,7 +34,22 @@ CREATE TABLE IF NOT EXISTS notice_routes (
 );
 CREATE TABLE IF NOT EXISTS notices (
 	id TEXT PRIMARY KEY, text TEXT NOT NULL, created INTEGER NOT NULL
-);`
+);
+CREATE TABLE IF NOT EXISTS route_capability (
+	route TEXT NOT NULL, capability TEXT NOT NULL, notified TEXT NOT NULL,
+	pending_at INTEGER, last_sent INTEGER NOT NULL, recheck_after INTEGER NOT NULL DEFAULT 0,
+	blocked_state TEXT, PRIMARY KEY (route, capability)
+);
+CREATE TABLE IF NOT EXISTS notice_delivery (
+	id TEXT PRIMARY KEY REFERENCES notices(id) ON DELETE CASCADE,
+	in_flight INTEGER NOT NULL DEFAULT 0, uncertain INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS notice_transitions (
+	id TEXT NOT NULL REFERENCES notices(id) ON DELETE CASCADE,
+	capability TEXT NOT NULL, incident TEXT NOT NULL,
+	PRIMARY KEY (id, capability)
+);
+CREATE TABLE IF NOT EXISTS monitor_migrations (name TEXT PRIMARY KEY);`
 
 type Config struct {
 	bridgeapi.Listener
@@ -176,16 +190,17 @@ type Profile struct {
 }
 
 type service struct {
-	config  Config
-	profile Profile
-	checks  map[string]Check
-	db      *sql.DB
-	client  *http.Client
-	ctx     context.Context
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	running map[string]chan struct{}
-	healthy atomic.Bool
+	config           Config
+	profile          Profile
+	checks           map[string]Check
+	db               *sql.DB
+	client           *http.Client
+	ctx              context.Context
+	wg               sync.WaitGroup
+	mu               sync.Mutex
+	running          map[string]chan struct{}
+	deliveryWarnings map[string]bool
+	healthy          atomic.Bool
 }
 
 func Serve(ctx context.Context, config Config, profile Profile) error {
@@ -195,6 +210,9 @@ func Serve(ctx context.Context, config Config, profile Profile) error {
 	db, closeDB, err := bridgeapi.OpenSQLite(config.Database, schema)
 	if err != nil {
 		return err
+	}
+	if err := recoverNotices(db); err != nil {
+		return errors.Join(err, closeDB())
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s := &service{
@@ -416,84 +434,6 @@ func (s *service) snapshot(ctx context.Context) (Snapshot, error) {
 	return out, tx.Commit()
 }
 
-func (s *service) changes(now time.Time) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	type transition struct {
-		Change
-		incident string
-	}
-	var eligible []transition
-	changed := false
-	for _, id := range s.profile.Capabilities {
-		status, err := s.status(tx, id, now)
-		if err != nil {
-			return err
-		}
-		if status.State == "unknown" {
-			continue
-		}
-		incident := "affected"
-		if status.State == "available" {
-			incident = "available"
-		}
-		var notified string
-		var pending sql.NullInt64
-		var last int64
-		err = tx.QueryRow("SELECT notified,pending_at,last_sent FROM capability WHERE id=?", id).Scan(&notified, &pending, &last)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			_, err = tx.Exec("INSERT INTO capability VALUES (?,?,NULL,0)", id, incident)
-		case err != nil:
-			return err
-		case incident == notified:
-			if pending.Valid {
-				_, err = tx.Exec("UPDATE capability SET pending_at=NULL WHERE id=?", id)
-			}
-		default:
-			if !pending.Valid {
-				pending.Int64 = now.UnixMilli()
-				_, err = tx.Exec("UPDATE capability SET pending_at=? WHERE id=?", pending.Int64, id)
-			}
-			if incident == "available" || now.UnixMilli()-last >= (5*time.Minute).Milliseconds() {
-				eligible = append(eligible, transition{Change{id, status.State}, incident})
-				changed = changed || now.Sub(time.UnixMilli(pending.Int64)) >= s.profile.GroupWindow
-			}
-		}
-		if err != nil {
-			return err
-		}
-	}
-	if changed {
-		replies := make([]Change, 0, len(eligible))
-		for _, next := range eligible {
-			replies = append(replies, next.Change)
-			if _, err := tx.Exec("UPDATE capability SET notified=?,pending_at=NULL,last_sent=? WHERE id=?",
-				next.incident, now.UnixMilli(), next.ID); err != nil {
-				return err
-			}
-		}
-		text := s.profile.Notice(s.config.Locale, replies, now)
-		for _, b := range s.config.bridges() {
-			id := uuid.NewString()
-			if _, err := tx.Exec("INSERT INTO notices VALUES (?,?,?)", id, text, now.UnixMilli()); err != nil {
-				return err
-			}
-			if _, err := tx.Exec("INSERT INTO notice_routes VALUES (?,?)", id, b.key()); err != nil {
-				return err
-			}
-		}
-	}
-	_, err = tx.Exec("DELETE FROM notices WHERE created<=?", now.Add(-2*time.Minute).UnixMilli())
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 func (s *service) send(b Bridge, id, text string) {
 	body, err := json.Marshal(map[string]string{"destination": b.Destination, "text": text})
 	if err != nil {
@@ -508,22 +448,56 @@ func (s *service) send(b Bridge, id, text string) {
 	request.Header.Set("Authorization", "Bearer "+b.producerToken)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Idempotency-Key", id)
+	started, err := s.startNotice(id, time.Now())
+	if err != nil {
+		s.failed(err)
+	}
+	if err != nil || !started {
+		return
+	}
 	response, err := s.client.Do(request)
 	if err != nil {
+		s.failed(s.settleNotice(id, ambiguousDelivery, time.Now()))
 		if s.ctx.Err() == nil {
-			slog.Warn("Could not reach bridge", "notice_id", id)
+			s.warnDelivery(b, id, "transport", 0)
 		}
 		return
 	}
-	response.Body.Close()
-	status := response.StatusCode
-	if status >= 500 || status == 408 || status == 429 {
-		return
+	defer response.Body.Close()
+	outcome := classifyNoticeResponse(response)
+	s.failed(s.settleNotice(id, outcome, time.Now()))
+	switch outcome {
+	case acceptedDelivery:
+		key := b.key() + "\x00"
+		s.mu.Lock()
+		for warning := range s.deliveryWarnings {
+			if strings.HasPrefix(warning, key) {
+				delete(s.deliveryWarnings, warning)
+			}
+		}
+		s.mu.Unlock()
+	case rejectedDelivery:
+		category := "rejected"
+		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+			category = "authorization"
+		}
+		s.warnDelivery(b, id, category, response.StatusCode)
+	case ambiguousDelivery:
+		s.warnDelivery(b, id, "uncertain-response", response.StatusCode)
 	}
-	_, err = s.db.Exec("DELETE FROM notices WHERE id=?", id)
-	s.failed(err)
-	if status >= 300 {
-		slog.Warn("Bridge rejected notice", "notice_id", id, "status", status)
+}
+
+func (s *service) warnDelivery(bridge Bridge, id, category string, status int) {
+	key := bridge.key() + "\x00" + category
+	s.mu.Lock()
+	if s.deliveryWarnings == nil {
+		s.deliveryWarnings = make(map[string]bool)
+	}
+	seen := s.deliveryWarnings[key]
+	s.deliveryWarnings[key] = true
+	s.mu.Unlock()
+	if !seen {
+		slog.Warn("Bridge notice not confirmed", "notice_id", id, "class", category, "status", status)
 	}
 }
 
