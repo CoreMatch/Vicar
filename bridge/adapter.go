@@ -12,9 +12,11 @@ type Event struct {
 	Group        string
 	ID           string
 	Sender       string
+	SenderName   string
 	Content      string
 	MessageIndex string
 	Reference    string
+	QuotedText   string
 	Bot          bool
 	Plain        bool
 	Quoted       bool

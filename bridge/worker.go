@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 )
@@ -97,7 +98,13 @@ func (b *service) cleanup(now time.Time) error {
 }
 
 func (b *service) processCommand(row work) error {
-	if _, err := b.db.Exec("UPDATE work SET status='handling',updated=? WHERE id=? AND status='queued'", time.Now().UnixMilli(), row.id); err != nil {
+	now := time.Now().UnixMilli()
+	claimed, err := b.db.Exec("UPDATE work SET status='handling',updated=? WHERE id=? AND status='queued' AND expires>?", now, row.id, now)
+	if err != nil {
+		return err
+	}
+	count, err := claimed.RowsAffected()
+	if err != nil || count == 0 {
 		return err
 	}
 	text := row.text.String
@@ -118,7 +125,7 @@ func (b *service) processCommand(row work) error {
 		// Recover "handling" on restart so a canceled callback can be retried.
 		return nil
 	}
-	if _, err := b.db.Exec("UPDATE work SET text=?,locale=?,sender=NULL,status='queued',updated=? WHERE id=?", text, locale, time.Now().UnixMilli(), row.id); err != nil {
+	if _, err := b.db.Exec("UPDATE work SET text=?,locale=?,sender=NULL,status='queued',updated=? WHERE id=? AND status='handling'", text, locale, time.Now().UnixMilli(), row.id); err != nil {
 		return err
 	}
 	if b.adapter.Ready() {
@@ -134,9 +141,18 @@ func (b *service) deliver(row work, text string) error {
 	}
 	group, configured := b.config.Groups[row.destination]
 	active := row.kind == "active"
-	if !configured || (active && strings.HasPrefix(row.service, "chat:") &&
-		(b.feature == nil || !b.feature.CanDeliver(row.service, row.destination))) {
+	if !configured {
 		return b.finish(row.id, "failed", "delivery_denied")
+	}
+	if active {
+		if strings.HasPrefix(row.service, "chat:") {
+			if b.feature == nil || !b.feature.CanDeliver(row.service, row.destination) {
+				return b.finish(row.id, "failed", "delivery_denied")
+			}
+		} else if !slices.Contains(b.config.Services[row.service].Destinations, row.destination) {
+			// A queued message may have outlived the producer's destination grant.
+			return b.finish(row.id, "failed", "delivery_denied")
+		}
 	}
 	tx, err := b.db.Begin()
 	if err != nil {

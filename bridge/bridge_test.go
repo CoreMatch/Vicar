@@ -134,3 +134,157 @@ func TestV1QueueAndCommand(t *testing.T) {
 		t.Fatalf("interrupted delivery was not recovered safely: %+v, %v", row, err)
 	}
 }
+
+func TestCommandClaimDoesNotResurrectExpiredWork(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("an expired command reached the service")
+		bridgeapi.Success(w, 200, map[string]any{"reply": map[string]string{"text": "late reply"}})
+	}))
+	defer upstream.Close()
+	for _, swept := range []bool{false, true} {
+		name := "expired before sweep"
+		if swept {
+			name = "swept after selection"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, closeDB, err := bridgeapi.OpenSQLite(":memory:", schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeDB()
+			adapter := recordingAdapter{make(chan Event, 1)}
+			s := &service{
+				adapter: adapter, db: db, client: upstream.Client(), ctx: t.Context(),
+				byGroup: map[string]string{"group": "community"},
+				config: Config{Source: "urn:vicar:test", Groups: map[string]Group{
+					"community": {ExternalID: "group", Locale: "en", Routes: map[string]string{"mc.status": "mc"}},
+				}, Services: map[string]Service{
+					"mc": {CommandURL: upstream.URL, commandToken: "command"},
+				}},
+			}
+			s.healthy.Store(true)
+			s.admit(Event{Group: "group", ID: "late", Sender: "sender", Content: "/mc status", Plain: true})
+			selected, err := scanWork(db.QueryRow("SELECT " + columns + " FROM work WHERE kind='command'"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if swept {
+				if err := s.expire(time.UnixMilli(selected.expires)); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := db.Exec("UPDATE work SET expires=? WHERE id=?", time.Now().Add(-time.Second).UnixMilli(), selected.id); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.processCommand(selected); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.expire(time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			row, err := scanWork(db.QueryRow("SELECT "+columns+" FROM work WHERE id=?", selected.id))
+			if err != nil || row.status != "failed" || row.failure.String != "delivery_expired" || row.text.Valid || row.sender.Valid || row.replyID.Valid {
+				t.Fatalf("expired command was changed: %+v, %v", row, err)
+			}
+			select {
+			case notice := <-adapter.delivered:
+				t.Fatalf("expired command reached the group: %+v", notice)
+			default:
+			}
+		})
+	}
+}
+
+func TestCommandWorkerKeepsOtherRouteAvailableDuringHAOutage(t *testing.T) {
+	haCalls := make(chan bridgeapi.Command, 2)
+	releaseHA := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event bridgeapi.Command
+		if err := bridgeapi.Decode(r.Body, 8192, &event); err != nil {
+			t.Errorf("invalid callback: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Path {
+		case "/ha":
+			if event.Data.Command != "ha.status" {
+				t.Errorf("wrong HA event: %+v", event)
+			}
+			select {
+			case haCalls <- event:
+			default:
+				t.Error("too many HA attempts")
+			}
+			select {
+			case <-releaseHA:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/mc":
+			if event.Data.Command != "mc.status" {
+				t.Errorf("wrong Minecraft event: %+v", event)
+			}
+			bridgeapi.Success(w, 200, map[string]any{"reply": map[string]string{"text": "Minecraft entry is reachable"}})
+		default:
+			t.Errorf("unexpected callback path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+	db, closeDB, err := bridgeapi.OpenSQLite(":memory:", schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	adapter := recordingAdapter{make(chan Event, 4)}
+	s := &service{
+		adapter: adapter, db: db, client: bridgeapi.Client(2500 * time.Millisecond), ctx: ctx,
+		byGroup: map[string]string{"group": "community"},
+		config: Config{Source: "urn:vicar:test", Groups: map[string]Group{
+			"community": {ExternalID: "group", Locale: "en", Routes: map[string]string{"mc.status": "mc", "ha.status": "ha"}},
+		}, Services: map[string]Service{
+			"mc": {CommandURL: upstream.URL + "/mc", commandToken: "mc-command"},
+			"ha": {CommandURL: upstream.URL + "/ha", commandToken: "ha-command"},
+		}},
+	}
+	s.healthy.Store(true)
+	s.wg.Go(s.run)
+	defer func() {
+		cancel()
+		s.wg.Wait()
+	}()
+	s.admit(Event{Group: "group", ID: "ha-message", Sender: "tester", Content: "/ha status", Plain: true})
+	var first bridgeapi.Command
+	select {
+	case first = <-haCalls:
+	case <-ctx.Done():
+		t.Fatal("HA callback did not start")
+	}
+	s.admit(Event{Group: "group", ID: "mc-message", Sender: "tester", Content: "/mc status", Plain: true})
+	select {
+	case reply := <-adapter.delivered:
+		if reply.ID != "mc-message" || reply.Content != "Minecraft entry is reachable" {
+			t.Fatalf("expected Minecraft reply while HA is stalled, got %+v", reply)
+		}
+	case <-ctx.Done():
+		t.Fatal("Minecraft reply waited on the HA route")
+	}
+	close(releaseHA)
+	select {
+	case retry := <-haCalls:
+		if retry.ID != first.ID || retry.Source != first.Source {
+			t.Fatalf("retry identity changed: first=%+v, retry=%+v", first, retry)
+		}
+	case <-ctx.Done():
+		t.Fatal("no retry after transient HA failure")
+	}
+	select {
+	case reply := <-adapter.delivered:
+		if reply.ID != "ha-message" || reply.Content != unavailableText("en") {
+			t.Fatalf("expected one localized HA error reply, got %+v", reply)
+		}
+	case <-ctx.Done():
+		t.Fatal("HA failure did not produce a bounded reply")
+	}
+}
